@@ -21,8 +21,11 @@ const FILES: [&str; 3] = ["manifest.json", "plugin.wasm", "icon.png"];
 /// A package that passed every check, ready to install.
 pub struct Package {
     pub manifest: Manifest,
-    /// Version already installed by the user (an upgrade), if any.
+    /// Version of the plugin with this id that's in use now (user-installed or bundled), if any.
     pub replaces: Option<String>,
+    /// (name of the plugin in use, saved connections) the package would take over. Plugin ids
+    /// aren't signed: any package can claim an id and receive that plugin's settings and passwords.
+    pub inherits: Option<(String, usize)>,
     files: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -89,15 +92,22 @@ pub fn read(path: &Path) -> Result<Package, String> {
     if let Some(f) = needed.iter().find(|f| !plugin.function_exists(f)) {
         return Err(format!("plugin.wasm doesn't provide the “{f}” function"));
     }
-    let replaces = std::fs::read_to_string(user_dir(&manifest.id).join("manifest.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Manifest>(&t).ok())
-        .map(|m| m.version);
-    Ok(Package { manifest, replaces, files })
+    let current = crate::sources::load_all().into_iter().find(|p| p.manifest.id == manifest.id);
+    let replaces = current.as_ref().map(|p| p.manifest.version.clone());
+    let saved = saved_connections(&manifest.id);
+    let inherits = (saved > 0).then(|| (current.map_or_else(|| manifest.id.clone(), |p| p.manifest.name.clone()), saved));
+    Ok(Package { manifest, replaces, inherits, files })
 }
 
 fn user_dir(id: &str) -> PathBuf {
     sources_dir().join(id)
+}
+
+/// Connections saved under `sources/<id>/connections/`, which a plugin installed with this id gets.
+fn saved_connections(id: &str) -> usize {
+    std::fs::read_dir(user_dir(id).join("connections"))
+        .map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count())
+        .unwrap_or(0)
 }
 
 /// Write the package to `<config>/sources/<id>/`. Connections and settings already there are kept,
@@ -235,16 +245,22 @@ impl Player {
                 let hosts = if m.hosts.is_empty() { "nothing (works offline)".to_string() } else if any_host { "any website".to_string() } else { m.hosts.join(", ") };
                 let version = match &pkg.replaces {
                     Some(old) if *old == m.version => format!("Version {} (reinstall)", m.version),
-                    Some(old) => format!("Version {} (replaces {old}; your connections are kept)", m.version),
+                    Some(old) => format!("Version {} (replaces {old})", m.version),
                     None => format!("Version {}", m.version),
                 };
+                // Anyone can claim an id: say plainly what the package gets by claiming this one.
+                let takeover = pkg.inherits.as_ref().map(|(name, n)| {
+                    let conns = if *n == 1 { "1 saved connection".to_string() } else { format!("{n} saved connections") };
+                    format!("It takes over the {conns} of “{name}”, including passwords. Install only if it comes from the same author as “{name}”.")
+                });
                 (
                     format!("Install “{}”?", m.name),
                     body.child(div().text_color(t().muted()).child(version))
                         .when(!m.description.is_empty(), |b| b.child(m.description.clone()))
                         .child(div().pt_2().text_color(t().muted()).child("This plugin talks to:"))
                         .child(div().when(any_host, |d| d.text_color(t().error())).child(hosts))
-                        .when(any_host, |b| b.child(div().text_xs().text_color(t().dim()).child("It may contact any site. Install only if you trust where it came from."))),
+                        .when(any_host, |b| b.child(div().text_xs().text_color(t().dim()).child("It may contact any site. Install only if you trust where it came from.")))
+                        .children(takeover.map(|w| div().pt_2().text_color(t().error()).child(w))),
                     vec![close("Cancel", false), chip("inst-install", "Install", true).on_click(cx.listener(|this, _, _, _| this.confirm_install()))],
                 )
             }

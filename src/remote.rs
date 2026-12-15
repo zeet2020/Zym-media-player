@@ -79,18 +79,32 @@ pub fn host_allowed(host: &str, patterns: &[String]) -> bool {
 
 pub fn list(t: &Target, user: &str, pass: &str) -> Result<Vec<Entry>, String> {
     let mut entries = match t.scheme.as_str() {
-        "ftp" => list_ftp(t, user, pass),
+        "ftp" => list_ftp(t, user, pass, TIMEOUT),
         _ => list_sftp(t, user, pass),
     }?;
     entries.retain(|e| e.name != "." && e.name != "..");
     Ok(entries)
 }
 
-fn list_ftp(t: &Target, user: &str, pass: &str) -> Result<Vec<Entry>, String> {
+/// TCP connection whose reads and writes give up after `timeout`. Extism's plugin timeout can't
+/// interrupt a host function blocked in native code, so a stalled server must not block forever.
+fn tcp_with_timeout(addr: std::net::SocketAddr, timeout: Duration) -> std::io::Result<std::net::TcpStream> {
+    let s = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
+    s.set_write_timeout(Some(timeout))?;
+    Ok(s)
+}
+
+// ponytail: per-read timeout, so a server trickling a byte every few seconds can still hold the call; add an overall deadline if that shows up.
+fn list_ftp(t: &Target, user: &str, pass: &str, timeout: Duration) -> Result<Vec<Entry>, String> {
     use std::net::ToSocketAddrs;
     use suppaftp::list::ListParser;
     let addr = (t.host.as_str(), t.port).to_socket_addrs().map_err(|e| format!("can't resolve {}: {e}", t.host))?.next().ok_or("no address")?;
-    let mut ftp = suppaftp::FtpStream::connect_timeout(addr, TIMEOUT).map_err(|e| format!("FTP connect failed: {e}"))?;
+    // Own stream, not FtpStream::connect_timeout: that reads the greeting before a read timeout can be set.
+    let stream = tcp_with_timeout(addr, timeout).map_err(|e| format!("FTP connect failed: {e}"))?;
+    let mut ftp = suppaftp::FtpStream::connect_with_stream(stream)
+        .map_err(|e| format!("FTP connect failed: {e}"))?
+        .passive_stream_builder(move |a| tcp_with_timeout(a, timeout).map_err(suppaftp::FtpError::ConnectionError));
     let (u, p) = if user.is_empty() { ("anonymous", "anonymous@") } else { (user, pass) };
     ftp.login(u, p).map_err(|e| format!("FTP login failed — check username and password ({e})"))?;
     // MLSD is machine-readable; fall back to LIST (unix, then DOS format) on old servers.
@@ -328,6 +342,21 @@ pub(crate) mod tests {
         let err = list(&t, "zym-test-no-such-user", "x").unwrap_err();
         assert!(err.contains("CHANGED"), "{err}");
         eprintln!("ok: handshake, TOFU store, login-failed and key-change refusal");
+    }
+
+    /// A server that accepts but never answers must not hang the listing (and the plugin call).
+    #[test]
+    fn ftp_silent_server_times_out() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let _held = server.accept(); // accept, then say nothing
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let t = parse_url(&format!("ftp://127.0.0.1:{port}/")).unwrap();
+        let start = std::time::Instant::now();
+        assert!(list_ftp(&t, "", "", Duration::from_millis(300)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
     }
 
     /// Live FTP listing against the in-process server.

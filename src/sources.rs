@@ -150,7 +150,8 @@ pub struct Detail {
 }
 
 impl Info {
-    /// Keep a plugin's card within sane bounds and drop unsafe image URLs (same rule as item art).
+    /// Keep a card within sane bounds. Image URLs are checked where a plugin's card comes in
+    /// (parse_playback); `from_item` only uses item art that parse_page already checked.
     fn sanitize(mut self) -> Self {
         let cut = |s: &mut String, n: usize| {
             if let Some((i, _)) = s.char_indices().nth(n) {
@@ -161,11 +162,6 @@ impl Info {
         cut(&mut self.title, 200);
         if let Some(d) = self.description.as_mut() {
             cut(d, 4000);
-        }
-        for u in [&mut self.poster, &mut self.backdrop] {
-            if !ok_image(u) {
-                *u = None;
-            }
         }
         self.badges.truncate(8);
         self.details.truncate(20);
@@ -203,12 +199,28 @@ pub struct SubtitleRef {
     pub url: String,
 }
 
-fn ok_image(u: &Option<String>) -> bool {
-    u.as_deref().is_none_or(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:image/"))
+/// Host of a `scheme://[user@]host[:port]/…` URL ("" if it has none).
+fn url_host(u: &str) -> &str {
+    let rest = u.split_once("://").map_or("", |(_, r)| r);
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    }
+}
+
+/// Image URLs a plugin may show: data:image, or http(s) to a host in its manifest `hosts`. The player
+/// fetches art itself, outside the sandbox, so art must not reach hosts the plugin itself can't.
+fn ok_image(u: &Option<String>, hosts: &[String]) -> bool {
+    u.as_deref().is_none_or(|u| {
+        u.starts_with("data:image/") || ((u.starts_with("http://") || u.starts_with("https://")) && crate::remote::host_allowed(url_host(u), hosts))
+    })
 }
 
 /// Lenient page parse (spec §6): unknown fields ignored, bad items dropped, only a broken shape fails.
-pub fn parse_page(v: Value) -> Result<Page, String> {
+/// `hosts` = the plugin's manifest `hosts`, which art URLs must stay within.
+pub fn parse_page(v: Value, hosts: &[String]) -> Result<Page, String> {
     let sections = v.get("sections").and_then(Value::as_array).ok_or("plugin returned a page without `sections`")?;
     let mut page = Page {
         title: v.get("title").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -223,7 +235,7 @@ pub fn parse_page(v: Value) -> Result<Page, String> {
                 Ok(mut it) if !it.id.is_empty() && (it.route.is_some() || it.playable) => {
                     // Bad art URLs: drop the field, keep the item.
                     for f in [&mut it.art.poster, &mut it.art.thumb, &mut it.art.backdrop, &mut it.art.logo] {
-                        if !ok_image(f) {
+                        if !ok_image(f, hosts) {
                             *f = None;
                         }
                     }
@@ -245,7 +257,7 @@ fn header_name_ok(n: &str) -> bool {
 }
 
 /// Strict playback check (spec §4): network schemes only, safe headers, http(s) subtitles.
-pub fn parse_playback(v: Value) -> Result<Playback, String> {
+pub fn parse_playback(v: Value, hosts: &[String]) -> Result<Playback, String> {
     let pb: Playback = serde_json::from_value(v).map_err(|e| format!("invalid playback: {e}"))?;
     if pb.url.contains('\0') || pb.subtitles.iter().any(|s| s.url.contains('\0')) {
         return Err("refused URL containing a NUL byte".into());
@@ -262,7 +274,14 @@ pub fn parse_playback(v: Value) -> Result<Playback, String> {
         return Err(format!("refused subtitle URL: {}", s.url));
     }
     let mut pb = pb;
-    pb.info = pb.info.map(Info::sanitize);
+    pb.info = pb.info.map(|mut info| {
+        for u in [&mut info.poster, &mut info.backdrop] {
+            if !ok_image(u, hosts) {
+                *u = None;
+            }
+        }
+        info.sanitize()
+    });
     Ok(pb)
 }
 
@@ -321,7 +340,7 @@ impl Installed {
             let settings = std::fs::read_to_string(&legacy).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
             let migrated = ConnFile { name: self.manifest.name.clone(), settings };
             if std::fs::create_dir_all(self.conn_dir()).is_ok()
-                && std::fs::write(self.conn_dir().join("default.json"), serde_json::to_string_pretty(&migrated).unwrap()).is_ok()
+                && write_private(&self.conn_dir().join("default.json"), &serde_json::to_string_pretty(&migrated).unwrap()).is_ok()
             {
                 std::fs::remove_file(&legacy).ok();
             }
@@ -348,6 +367,12 @@ impl Installed {
 impl Source {
     fn open(installed: &Arc<Installed>, conn_id: &str) -> Self {
         let file = installed.conn_dir().join(format!("{conn_id}.json"));
+        // Files saved by older versions were group/world-readable; tighten them (no-op if missing).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+        }
         // ponytail: settings (incl. secrets) are plain JSON per connection; move `secret` fields to the OS keyring.
         let saved: ConnFile = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         Self {
@@ -381,7 +406,7 @@ impl Source {
         let name = if name.trim().is_empty() { self.manifest.name.clone() } else { name.trim().to_string() };
         let data = ConnFile { name: name.clone(), settings: values.clone() };
         std::fs::create_dir_all(self.file.parent().unwrap()).map_err(|e| format!("saving settings: {e}"))?;
-        std::fs::write(&self.file, serde_json::to_string_pretty(&data).unwrap()).map_err(|e| format!("saving settings: {e}"))?;
+        write_private(&self.file, &serde_json::to_string_pretty(&data).unwrap()).map_err(|e| format!("saving settings: {e}"))?;
         *self.name.lock().unwrap_or_else(PoisonError::into_inner) = name;
         *self.settings.lock().unwrap_or_else(PoisonError::into_inner) = values;
         *self.plugin.lock().unwrap_or_else(PoisonError::into_inner) = None; // config is baked into the instance; rebuild on next call
@@ -449,17 +474,31 @@ impl Source {
     }
 
     pub fn home(&self) -> Result<Page, String> {
-        parse_page(self.call("home", &json!({}))?)
+        parse_page(self.call("home", &json!({}))?, &self.manifest.hosts)
     }
     pub fn browse(&self, route: &str, cursor: Option<&str>) -> Result<Page, String> {
-        parse_page(self.call("browse", &json!({ "route": route, "cursor": cursor }))?)
+        parse_page(self.call("browse", &json!({ "route": route, "cursor": cursor }))?, &self.manifest.hosts)
     }
     pub fn search(&self, query: &str, cursor: Option<&str>) -> Result<Page, String> {
-        parse_page(self.call("search", &json!({ "query": query, "cursor": cursor }))?)
+        parse_page(self.call("search", &json!({ "query": query, "cursor": cursor }))?, &self.manifest.hosts)
     }
     pub fn resolve(&self, id: &str) -> Result<Playback, String> {
-        parse_playback(self.call("resolve", &json!({ "id": id }))?)
+        parse_playback(self.call("resolve", &json!({ "id": id }))?, &self.manifest.hosts)
     }
+}
+
+/// Write a file only the user can read: connection settings hold passwords and tokens.
+/// (Windows: %APPDATA% is already private to the user.)
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(path)?;
+    // `mode` only applies when the file is created; an existing one keeps its old mode otherwise.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    std::io::Write::write_all(&mut f, text.as_bytes())
 }
 
 /// <config>/zym-player/sources/<id>/{manifest.json, plugin.wasm}
@@ -548,6 +587,51 @@ impl gpui::http_client::HttpClient for ImageFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A plugin allowed everywhere; host limits are tested in `art_stays_within_manifest_hosts`.
+    fn parse_page(v: Value) -> Result<Page, String> {
+        super::parse_page(v, &["*".into()])
+    }
+    fn parse_playback(v: Value) -> Result<Playback, String> {
+        super::parse_playback(v, &["*".into()])
+    }
+
+    #[test]
+    fn art_stays_within_manifest_hosts() {
+        let hosts = ["nas.local".to_string(), "*.cdn.example".to_string()];
+        let p = super::parse_page(
+            json!({ "sections": [{ "items": [{ "id": "a", "kind": "movie", "title": "t", "playable": true, "art": {
+                "poster": "https://nas.local:8080/p.jpg", "thumb": "https://img.cdn.example/t.jpg",
+                "backdrop": "https://evil.example/leak?secret=1", "logo": "http://user@evil.example@nas.local/x" } }] }] }),
+            &hosts,
+        )
+        .unwrap();
+        let art = &p.sections[0].items[0].art;
+        assert_eq!(art.poster.as_deref(), Some("https://nas.local:8080/p.jpg"));
+        assert_eq!(art.thumb.as_deref(), Some("https://img.cdn.example/t.jpg"));
+        assert_eq!(art.backdrop, None, "host not in manifest: dropped, item kept");
+        assert_eq!(art.logo.as_deref(), Some("http://user@evil.example@nas.local/x"), "host is what follows the last '@'");
+        let pb = super::parse_playback(json!({ "url": "https://nas.local/v.mkv", "info": { "poster": "https://evil.example/p.jpg", "backdrop": "data:image/png;base64,AA" } }), &hosts).unwrap();
+        let info = pb.info.unwrap();
+        assert_eq!((info.poster, info.backdrop.as_deref()), (None, Some("data:image/png;base64,AA")));
+        // Offline plugin (no hosts): only inline images.
+        let p = super::parse_page(json!({ "sections": [{ "items": [{ "id": "a", "kind": "x", "title": "t", "playable": true, "art": { "poster": "https://nas.local/p.jpg" } }] }] }), &[]).unwrap();
+        assert_eq!(p.sections[0].items[0].art.poster, None);
+        assert_eq!((url_host("https://[::1]:8/x"), url_host("http://h?q=a@b"), url_host("nope")), ("::1", "h", ""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connection_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = std::env::temp_dir().join(format!("zym-private-{}.json", std::process::id()));
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o664)).unwrap();
+        write_private(&f, "{}").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "existing file tightened");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{}");
+        std::fs::remove_file(&f).ok();
+    }
 
     #[test]
     fn page_drops_bad_items_and_bad_art_only() {
