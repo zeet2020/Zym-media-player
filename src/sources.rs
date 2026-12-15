@@ -568,12 +568,17 @@ impl gpui::http_client::HttpClient for ImageFetcher {
         &self,
         req: gpui::http_client::Request<gpui::http_client::AsyncBody>,
     ) -> futures::future::BoxFuture<'static, anyhow::Result<gpui::http_client::Response<gpui::http_client::AsyncBody>>> {
+        // One agent (shared connection pool) with a deadline: a server that never answers would
+        // otherwise hold its thread forever.
+        static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+            ureq::Agent::new_with_config(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).build())
+        });
         let uri = req.uri().to_string();
         let (tx, rx) = futures::channel::oneshot::channel();
         // ponytail: thread per image; a small pool if big poster grids ever spawn too many.
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<_> {
-                let mut resp = ureq::get(&uri).call()?;
+                let mut resp = AGENT.get(&uri).call()?;
                 let status = resp.status().as_u16();
                 let bytes = resp.body_mut().with_config().limit(8 * 1024 * 1024).read_to_vec()?;
                 Ok(gpui::http_client::Response::builder().status(status).body(gpui::http_client::AsyncBody::from(bytes))?)

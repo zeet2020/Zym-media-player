@@ -68,7 +68,12 @@ Other keys are passed to mpv, so script key bindings work.
 
 ## Debugging
 
-Run with `ZYM_DEBUG=1` for verbose mpv logging and a UI-stall watchdog.
+The log is `~/.config/zym-player/logs/latest.log` (Windows: `%APPDATA%\zym-player\logs\`); the previous
+session's is `previous.log`.
+Run with `ZYM_DEBUG=1` for verbose mpv logging and every command sent to mpv (passwords hidden).
+
+A watchdog always runs: if the UI stops responding it logs what the main thread is waiting on, and
+after 20 seconds frozen (e.g. a hung GPU driver) it ends the player so the desktop can recover.
 
 ## License
 

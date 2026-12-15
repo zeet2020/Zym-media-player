@@ -91,8 +91,13 @@ fn redact(s: &str) -> String {
     while let Some(i) = rest.find("://") {
         out.push_str(&rest[..i + 3]);
         rest = &rest[i + 3..];
-        let auth_end = rest.find(['/', '"', ' ', ',', ']']).unwrap_or(rest.len());
-        if let Some(at) = rest[..auth_end].rfind('@') {
+        // The URL runs to the closing quote (args are logged with {:?}) or the end.
+        let url = &rest[..rest.find('"').unwrap_or(rest.len())];
+        let authority = &url[..url.find('/').unwrap_or(url.len())];
+        // A hand-typed password may hold an unencoded '/', so an '@' past the first '/' counts too
+        // when "user:" comes before it. That over-redacts "host:80/x@y"; fine for a log line.
+        let at = authority.rfind('@').or_else(|| url.rfind('@').filter(|&a| url[..a].contains(':')));
+        if let Some(at) = at {
             let user = rest[..at].split(':').next().unwrap_or("");
             out.push_str(&format!("{user}:***@"));
             rest = &rest[at + 1..];
@@ -636,5 +641,9 @@ mod redact_tests {
         assert_eq!(super::redact(r#"["loadfile", "sftp://me:p@ss@nas:22/a b.mkv", "replace"]"#), r#"["loadfile", "sftp://me:***@nas:22/a b.mkv", "replace"]"#);
         assert_eq!(super::redact("http://host/x?a=b@c"), "http://host/x?a=b@c"); // '@' after the path isn't userinfo
         assert_eq!(super::redact("no url here"), "no url here");
+        // Unencoded '/' in a hand-typed password.
+        assert_eq!(super::redact(r#"["loadfile", "ftp://me:pa/ss@nas/a.mkv"]"#), r#"["loadfile", "ftp://me:***@nas/a.mkv"]"#);
+        assert_eq!(super::redact("ftp://me:a/b/c@nas/x"), "ftp://me:***@nas/x");
+        assert_eq!(super::redact(r#"["a", "http://h/x@y", "sftp://u:p@[::1]:22/z"]"#), r#"["a", "http://h/x@y", "sftp://u:***@[::1]:22/z"]"#);
     }
 }
