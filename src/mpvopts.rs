@@ -1,4 +1,4 @@
-//! Settings › mpv: common mpv options as switches, choices and text fields, so nobody needs to
+//! Settings › Player: common mpv options as switches, choices and text fields, so nobody needs to
 //! write mpv.conf. A table: adding an option is one entry. Only options that work with the
 //! player's software renderer are listed (GPU-renderer options like deband or scalers do nothing).
 //! Values are saved in settings.json ("player"."mpv"), only when they differ from the default.

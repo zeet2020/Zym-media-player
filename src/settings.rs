@@ -61,7 +61,7 @@ pub struct PlayerPrefs {
     /// Let mpv read <config>/zym-player/mpv/mpv.conf (any mpv option). Applies at startup.
     #[serde(default)]
     pub mpv_conf: bool,
-    /// Settings › mpv option values that differ from mpv's defaults (see mpvopts.rs).
+    /// Settings › Player option values that differ from mpv's defaults (see mpvopts.rs).
     #[serde(default)]
     pub mpv: std::collections::BTreeMap<String, String>,
     /// Remember volume, picture, equalizer, loudness and subtitle size/position across sessions
@@ -149,7 +149,7 @@ const MPV_CONF_TEMPLATE: &str = "\
 # mpv options for Zym Media Player: one per line, same syntax as mpv's own mpv.conf.
 # Reference: https://mpv.io/manual/stable/#options
 #
-# Read only when Settings > mpv > \"Load mpv.conf\" is on; changes apply after restarting the player.
+# Read only when Settings > Player > \"Load mpv.conf\" is on; changes apply after restarting the player.
 # The player's own settings (hardware decoding, yt-dlp) and vo / video-rotate are applied
 # after this file and win; everything else here is used as written.
 #
@@ -264,7 +264,7 @@ fn file_name(p: &std::path::Path) -> String {
 pub enum Tab {
     Appearance,
     Plugins,
-    Mpv,
+    Player,
     Logs,
 }
 
@@ -429,7 +429,7 @@ impl Player {
         }
     }
 
-    /// Settings › mpv › Remember my choices.
+    /// Settings › Player › Remember my choices.
     pub fn set_remember(&mut self, on: bool) {
         self.update_prefs(|p| p.remember = on);
         self.remember = on;
@@ -450,7 +450,7 @@ impl Player {
     }
 
     pub fn render_settings(&self, s: &SettingsPanel, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Plugins, "Plugins"), (Tab::Mpv, "mpv"), (Tab::Logs, "Logs")];
+        let tabs = [(Tab::Appearance, "Appearance"), (Tab::Plugins, "Plugins"), (Tab::Player, "Player"), (Tab::Logs, "Logs")];
         let side = sidebar("SETTINGS")
             .children(tabs.map(|(tab, label)| {
                 sidebar_item(SharedString::from(format!("set-tab-{label}")), s.tab == tab).child(label).on_click(cx.listener(
@@ -468,7 +468,7 @@ impl Player {
         let body = match s.tab {
             Tab::Appearance => self.appearance_tab(cx),
             Tab::Plugins => self.plugins_tab(s, cx),
-            Tab::Mpv => self.mpv_tab(s, cx),
+            Tab::Player => self.mpv_tab(s, cx),
             Tab::Logs => self.logs_tab(s, cx),
         };
 

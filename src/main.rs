@@ -271,7 +271,7 @@ pub struct Player {
     /// Picture values in the `@zympic` filter (None = no filter).
     pic: Option<[i64; 5]>,
     pub info_open: bool,
-    /// Settings › mpv: couldn't create/open mpv.conf.
+    /// Settings › Player: couldn't create/open mpv.conf.
     pub mpv_conf_error: Option<String>,
     /// Settings › Logs: mpv sends everything (this session only).
     pub mpv_verbose: bool,
@@ -288,7 +288,7 @@ pub struct Player {
     stopped_at: Option<i64>,
     /// Title of the stream a content plugin is resolving for playback (shown as a badge over the video).
     pub opening: Option<String>,
-    /// Settings › mpv › Remember my choices (see settings::Remembered).
+    /// Settings › Player › Remember my choices (see settings::Remembered).
     pub remember: bool,
     /// What's saved as "remembered" (None = nothing yet / save the current choices).
     pub saved_choices: Option<settings::Remembered>,

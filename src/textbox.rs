@@ -27,9 +27,9 @@ pub enum Field {
     PlRename,
     PlNewName,
     PlAddUrl,
-    /// Settings › mpv: yt-dlp program path.
+    /// Settings › Player: yt-dlp program path.
     YtdlPath,
-    /// Settings › mpv: a text option (mpv option name).
+    /// Settings › Player: a text option (mpv option name).
     MpvOpt(&'static str),
 }
 

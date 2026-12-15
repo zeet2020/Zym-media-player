@@ -202,7 +202,7 @@ impl Mpv {
             // Decode on GPU, copy back for the sw renderer (Settings › Player can turn it off).
             mpv.opt("hwdec", settings::hwdec_value(prefs.hwdec));
             if prefs.mpv_conf {
-                // Settings › mpv: read the user's mpv.conf (+ input.conf, scripts/) at initialize.
+                // Settings › Player: read the user's mpv.conf (+ input.conf, scripts/) at initialize.
                 mpv.opt("config-dir", &settings::mpv_config_dir().to_string_lossy());
                 mpv.opt("config", "yes");
             }
@@ -212,7 +212,7 @@ impl Mpv {
             // The sw renderer can't rotate: mpv still hands it rotated crop rects and aborts
             // (mp_image_crop assertion). Rotation is done by a video filter instead, see set_rotation.
             mpv.opt("video-rotate", "no");
-            // "Resume where you left off" (Settings › mpv): positions saved next to the player's settings.
+            // "Resume where you left off" (Settings › Player): positions saved next to the player's settings.
             mpv.opt("watch-later-dir", &config_dir().join("watch_later").to_string_lossy());
             assert!(mpv_initialize(h) >= 0, "mpv_initialize failed");
             // After mpv.conf (if any): what Settings shows is what's in effect.
