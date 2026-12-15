@@ -559,7 +559,7 @@ impl Player {
             .playlist_entries()
             .into_iter()
             .enumerate()
-            .map(|(i, (file, title))| (playlists::display_name(&(title, file)), i as i64 == cur))
+            .map(|(i, (file, title))| (playlists::display_name(&title, &file), i as i64 == cur))
             .collect()
     }
 
@@ -711,19 +711,18 @@ impl Player {
 
     /// Audio/subtitle tracks of the current file: (id, label, selected).
     fn tracks(&self, kind: &str) -> Vec<(i64, String, bool)> {
-        let n = self.mpv.get_i64("track-list/count").unwrap_or(0);
-        (0..n)
-            .filter(|i| self.mpv.get_string(&format!("track-list/{i}/type")).as_deref() == Some(kind))
-            .map(|i| {
-                let g = |k: &str| self.mpv.get_string(&format!("track-list/{i}/{k}"));
-                let id = self.mpv.get_i64(&format!("track-list/{i}/id")).unwrap_or(0);
-                let label = match (g("title"), g("lang")) {
-                    (Some(t), Some(l)) => format!("{t} ({l})"),
-                    (Some(t), None) => t,
+        self.mpv
+            .tracks()
+            .into_iter()
+            .filter(|t| t.kind == kind)
+            .map(|t| {
+                let label = match (t.title, t.lang) {
+                    (Some(title), Some(l)) => format!("{title} ({l})"),
+                    (Some(title), None) => title,
                     (None, Some(l)) => l,
-                    (None, None) => format!("Track {id}"),
+                    (None, None) => format!("Track {}", t.id),
                 };
-                (id, label, self.mpv.get_flag(&format!("track-list/{i}/selected")))
+                (t.id, label, t.selected)
             })
             .collect()
     }
@@ -1105,12 +1104,15 @@ impl Player {
             (true, true) => "Clear A-B Loop",
         };
 
-        let chapters = m.get_i64("chapters").unwrap_or(0);
+        let titles = m.chapter_titles();
+        let chapters = titles.len();
         let cur_ch = m.get_i64("chapter").unwrap_or(-1);
-        let chapter_items: Vec<Item> = (0..chapters)
-            .map(|i| {
-                let t = m.get_string(&format!("chapter-list/{i}/title")).unwrap_or_else(|| format!("Chapter {}", i + 1));
-                mcmd(t, &["set", "chapter", &i.to_string()]).checked(i == cur_ch)
+        let chapter_items: Vec<Item> = titles
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let t = if t.is_empty() { format!("Chapter {}", i + 1) } else { t };
+                mcmd(t, &["set", "chapter", &i.to_string()]).checked(i as i64 == cur_ch)
             })
             .collect();
 
@@ -1470,8 +1472,9 @@ impl Render for Player {
             .gap(px(2.))
             .h(px(18.)) // same height as the icons so the meter sits on the icon line
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| {
+                // 5 per wheel notch (one 20 px line); a touchpad's many small deltas add up to the same.
                 let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
-                this.mpv.cmd(&["add", "volume", if dy > 0.0 { "5" } else { "-5" }]);
+                this.mpv.cmd(&["add", "volume", &format!("{:.2}", dy / 4.)]);
             }))
             .children((1..=10).map(|i| {
                 div()

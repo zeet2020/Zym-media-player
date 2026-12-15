@@ -2,6 +2,11 @@
 //! <config>/zym-player/playlists/ (VLC/mpv open them too; mpv expands .m3u natively, so playing one
 //! is just `loadfile`). A large panel like Explorer/Settings; the small playlist panel stays for
 //! quick queue use while watching.
+//!
+//! Streams from content plugins can need HTTP headers (a WebDAV login, an IPTV referrer). They're
+//! saved as `#EXTHTTP:{json}` before the entry (the IPTV apps' convention; mpv skips `#` lines) and
+//! handed to mpv's on_load hook (mpv.rs) before a saved playlist plays. Saved playlists can hold
+//! logins (those headers, `ftp://user:pass@` URLs), so they're written readable by the user only.
 
 use std::path::{Path, PathBuf};
 
@@ -12,8 +17,20 @@ use crate::textbox::Field;
 use crate::theme::t;
 use crate::{Panel, Player, chip};
 
-/// (title, file) — title may be empty.
-pub type Entry = (String, String);
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    /// May be empty.
+    pub title: String,
+    pub file: String,
+    /// HTTP headers the stream needs (`#EXTHTTP`).
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
+impl Entry {
+    pub fn new(title: impl Into<String>, file: impl Into<String>) -> Self {
+        Entry { title: title.into(), file: file.into(), headers: Default::default() }
+    }
+}
 
 // ------------------------------------------------------------------ files
 
@@ -50,29 +67,45 @@ fn check_name(name: &str) -> Result<&str, String> {
 fn save_in(dir: &Path, name: &str, entries: &[Entry]) -> Result<(), String> {
     let name = check_name(name)?;
     let mut text = String::from("#EXTM3U\n");
-    for (title, file) in entries {
-        if !title.is_empty() {
-            text.push_str(&format!("#EXTINF:-1,{}\n", title.replace('\n', " ")));
+    for e in entries {
+        if !e.title.is_empty() {
+            text.push_str(&format!("#EXTINF:-1,{}\n", e.title.replace('\n', " ")));
         }
-        text.push_str(file);
+        if !e.headers.is_empty() {
+            text.push_str(&format!("#EXTHTTP:{}\n", serde_json::to_string(&e.headers).unwrap_or_default()));
+        }
+        text.push_str(&e.file);
         text.push('\n');
     }
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(format!("{name}.m3u")), text).map_err(|e| e.to_string())
+    crate::sources::write_private(&dir.join(format!("{name}.m3u")), &text).map_err(|e| e.to_string())
 }
 
-/// Entries of an .m3u: `#EXTINF:<dur>,<title>` names the next line; other `#` lines are skipped.
+/// Entries of an .m3u: `#EXTINF:<dur>,<title>` names the next line and `#EXTHTTP:{json}` gives its
+/// headers; other `#` lines are skipped.
 fn parse_m3u(text: &str) -> Vec<Entry> {
     let mut out = vec![];
-    let mut title = String::new();
+    let mut next = Entry::default();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(info) = line.strip_prefix("#EXTINF:") {
-            title = info.split_once(',').map(|(_, t)| t.trim().to_string()).unwrap_or_default();
+            next.title = info.split_once(',').map(|(_, t)| t.trim().to_string()).unwrap_or_default();
+        } else if let Some(json) = line.strip_prefix("#EXTHTTP:") {
+            next.headers = serde_json::from_str(json).unwrap_or_default();
         } else if !line.starts_with('#') {
-            out.push((std::mem::take(&mut title), line.to_string()));
+            next.file = line.to_string();
+            out.push(std::mem::take(&mut next));
         }
     }
     out
+}
+
+/// Before mpv plays saved playlist `name`: give its streams' headers to the on_load hook.
+fn remember_headers(name: &str) {
+    for e in read_in(&dir(), name) {
+        if !e.headers.is_empty() {
+            crate::mpv::set_headers(&e.file, &e.headers);
+        }
+    }
 }
 
 fn read_in(dir: &Path, name: &str) -> Vec<Entry> {
@@ -104,11 +137,11 @@ fn absolute(file: &str) -> String {
     std::fs::canonicalize(file).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| file.to_string())
 }
 
-pub fn display_name((title, file): &Entry) -> String {
+pub fn display_name(title: &str, file: &str) -> String {
     if !title.is_empty() {
-        return title.clone();
+        return title.to_string();
     }
-    Path::new(file).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone())
+    Path::new(file).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| file.to_string())
 }
 
 // ------------------------------------------------------------------ state
@@ -224,8 +257,17 @@ impl Player {
         });
     }
 
+    /// The queue with what replaying it needs: plugin streams' headers, and their titles (from the
+    /// details card) where mpv has none.
     fn queue_entries(&self) -> Vec<Entry> {
-        self.mpv.playlist_entries().into_iter().map(|(file, title)| (title, absolute(&file))).collect()
+        self.mpv
+            .playlist_entries()
+            .into_iter()
+            .map(|(file, title)| {
+                let title = if title.is_empty() { self.infos.get(&file).map(|i| i.title.clone()).unwrap_or_default() } else { title };
+                Entry { title, headers: crate::mpv::headers(&file), file: absolute(&file) }
+            })
+            .collect()
     }
 
     /// "Save queue as": write the queue under that name (replaces a playlist of the same name).
@@ -289,7 +331,7 @@ impl Player {
         if url.is_empty() {
             return;
         }
-        self.edit_saved(|v| v.push((String::new(), absolute(&url))));
+        self.edit_saved(|v| v.push(Entry::new("", absolute(&url))));
         self.pl.add_url.clear();
     }
 
@@ -298,7 +340,7 @@ impl Player {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             this.update(cx, |p, cx| {
-                p.edit_saved(|v| v.extend(paths.iter().map(|x| (String::new(), x.to_string_lossy().into_owned()))));
+                p.edit_saved(|v| v.extend(paths.iter().map(|x| Entry::new("", x.to_string_lossy()))));
                 cx.notify();
             })
             .ok();
@@ -350,7 +392,7 @@ impl Player {
     fn queue_page(&self, count: i64, cx: &mut Context<Self>) -> Div {
         let cur = self.mpv.get_i64("playlist-pos").unwrap_or(-1);
         let rows = self.mpv.playlist_entries().into_iter().enumerate().map(|(i, (file, title))| {
-            item_row(format!("q-{i}"), i, &display_name(&(title, file)), i as i64 == cur)
+            item_row(format!("q-{i}"), i, &display_name(&title, &file), i as i64 == cur)
                 .on_click(cx.listener(move |this, _, _, _| this.mpv.cmd(&["playlist-play-index", &i.to_string()])))
                 .children(move_buttons("q", i, count as usize, cx, Player::queue_move))
                 .child(row_icon(format!("q-rm-{i}"), "trash").on_click(cx.listener(move |this, _, _, cx| {
@@ -394,9 +436,10 @@ impl Player {
         let pl = &self.pl;
         let n = pl.items.len();
         let rows = pl.items.iter().enumerate().map(|(i, e)| {
-            item_row(format!("s-{i}"), i, &display_name(e), false)
+            item_row(format!("s-{i}"), i, &display_name(&e.title, &e.file), false)
                 .on_click(cx.listener(move |this, _, _, _| {
                     if let Sel::Saved(name) = this.pl.sel.clone() {
+                        remember_headers(&name);
                         this.mpv.load_from(&path(&name).to_string_lossy(), i as i64);
                         this.back_to_queue();
                     }
@@ -421,12 +464,14 @@ impl Player {
         let actions = div()
             .child(chip("s-load", "Load", true).on_click(cx.listener(move |this, _, _, _| {
                 if let Sel::Saved(name) = this.pl.sel.clone() {
+                    remember_headers(&name);
                     this.mpv.load(&path(&name).to_string_lossy(), "replace");
                     this.back_to_queue();
                 }
             })))
             .child(chip("s-queue", "Add to queue", false).on_click(cx.listener(|this, _, _, _| {
                 if let Sel::Saved(name) = this.pl.sel.clone() {
+                    remember_headers(&name);
                     this.mpv.load(&path(&name).to_string_lossy(), "append-play");
                     this.notice(Ok(format!("Added “{name}” to the queue.")));
                 }
@@ -571,14 +616,25 @@ mod tests {
     fn save_read_rename() {
         let d = std::env::temp_dir().join(format!("zym-pl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        let items: Vec<Entry> = vec![("Song".into(), "/music/a.mp3".into()), (String::new(), "https://x/b.m3u8".into())];
+        let mut dav = Entry::new("Ep 1", "https://nas/dav/Ep%201.mkv");
+        dav.headers.insert("Authorization".into(), "Basic YTpi".into());
+        dav.headers.insert("X-Multi".into(), "a, b".into());
+        let items: Vec<Entry> = vec![Entry::new("Song", "/music/a.mp3"), Entry::new("", "https://x/b.m3u8"), dav];
 
         assert!(save_in(&d, "", &items).is_err(), "empty name");
         assert!(save_in(&d, "../evil", &items).is_err(), "no path separators");
         save_in(&d, "Mix", &items).unwrap();
         save_in(&d, "abc", &[]).unwrap();
-        assert_eq!(std::fs::read_to_string(d.join("Mix.m3u")).unwrap(), "#EXTM3U\n#EXTINF:-1,Song\n/music/a.mp3\nhttps://x/b.m3u8\n");
-        assert_eq!(read_in(&d, "Mix"), items, "round trip");
+        assert_eq!(
+            std::fs::read_to_string(d.join("Mix.m3u")).unwrap(),
+            "#EXTM3U\n#EXTINF:-1,Song\n/music/a.mp3\nhttps://x/b.m3u8\n#EXTINF:-1,Ep 1\n#EXTHTTP:{\"Authorization\":\"Basic YTpi\",\"X-Multi\":\"a, b\"}\nhttps://nas/dav/Ep%201.mkv\n"
+        );
+        assert_eq!(read_in(&d, "Mix"), items, "round trip, headers included");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(d.join("Mix.m3u")).unwrap().permissions().mode() & 0o777, 0o600, "may hold logins");
+        }
         assert!(read_in(&d, "abc").is_empty());
         assert_eq!(list_in(&d), ["abc", "Mix"], "case-insensitive order");
 
@@ -589,8 +645,9 @@ mod tests {
 
         // Other players' m3u: #EXTINF with duration, comments, blank lines, CRLF.
         let ext = parse_m3u("#EXTM3U\r\n#EXTINF:123,Artist - Track\r\n\r\nsong.mp3\r\n# comment\r\nhttp://radio\r\n");
-        assert_eq!(ext, [("Artist - Track".to_string(), "song.mp3".to_string()), (String::new(), "http://radio".to_string())]);
-        assert_eq!(display_name(&(String::new(), "/a/b/c.mkv".into())), "c.mkv");
+        assert_eq!(ext, [Entry::new("Artist - Track", "song.mp3"), Entry::new("", "http://radio")]);
+        assert_eq!(parse_m3u("#EXTHTTP:not json\nhttp://a\n"), [Entry::new("", "http://a")], "bad #EXTHTTP ignored");
+        assert_eq!(display_name("", "/a/b/c.mkv"), "c.mkv");
         assert_eq!((move_target(0, true, 3), move_target(0, false, 3)), (None, Some(1)), "top row only moves down");
         assert_eq!((move_target(2, true, 3), move_target(2, false, 3)), (Some(1), None), "bottom row only moves up");
     }

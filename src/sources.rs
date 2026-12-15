@@ -489,7 +489,7 @@ impl Source {
 
 /// Write a file only the user can read: connection settings hold passwords and tokens.
 /// (Windows: %APPDATA% is already private to the user.)
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

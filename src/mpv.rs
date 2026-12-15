@@ -22,13 +22,34 @@ static HOLD_FRAMES: AtomicU8 = AtomicU8::new(HOLD_OFF);
 const HOLD_OFF: u8 = 0;
 const HOLD_ON: u8 = 1;
 const HOLD_SHOW_LAST: u8 = 2;
+/// HTTP headers per stream URL (from content plugins, or saved playlists' `#EXTHTTP` lines).
+/// Applied by the `on_load` hook as per-file options whenever that URL opens, however it got into
+/// the playlist: played, queued, from a saved .m3u, or restarted after Stop.
+static HEADERS: Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Remember the headers `url` needs (none = forget). Values with CR/LF/NUL are dropped.
+pub fn set_headers(url: &str, headers: &std::collections::BTreeMap<String, String>) {
+    let clean: std::collections::BTreeMap<String, String> =
+        headers.iter().filter(|(k, v)| !k.is_empty() && !k.contains([':', '\r', '\n', '\0']) && !v.contains(['\r', '\n', '\0'])).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut map = HEADERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if clean.is_empty() {
+        map.remove(url);
+    } else {
+        map.insert(url.to_string(), clean);
+    }
+}
+
+pub fn headers(url: &str) -> std::collections::BTreeMap<String, String> {
+    HEADERS.lock().unwrap_or_else(PoisonError::into_inner).get(url).cloned().unwrap_or_default()
+}
+
 /// Why the last file failed to play (cleared when the next one starts or a file ends normally).
 pub(crate) static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// Properties the UI reads every frame. mpv_get_property waits for mpv's core, which is often busy
 /// (opening a stream, switching YouTube formats): 100-300 ms UI freezes, Explorer included. The event
 /// thread observes these instead and keeps the latest value here; reads never block.
-const OBSERVED: [&str; 27] = [
+const OBSERVED: [&str; 46] = [
     "time-pos", "duration", "pause", "idle-active", "eof-reached", "media-title", "mute", "volume", "playlist-count", "playlist-pos", "playlist",
     // ⓘ card file facts
     "filename", "file-size", "width", "height", "video-codec", "audio-codec-name", "file-format",
@@ -39,6 +60,13 @@ const OBSERVED: [&str; 27] = [
     "brightness", "contrast", "saturation", "gamma", "hue",
     // network stall overlay
     "paused-for-cache", "cache-buffering-state",
+    // Quick Settings pages (JSON lists parsed once per change: see tracks / chapter_titles)
+    "track-list", "speed", "video-aspect-override", "video-zoom", "audio-delay", "sub-delay", "sub-scale", "sub-pos",
+    "af", "hwdec", "deinterlace",
+    // right-click menu
+    "loop-file", "loop-playlist", "ab-loop-a", "ab-loop-b", "chapter", "chapter-list",
+    // About
+    "mpv-version", "ffmpeg-version",
 ];
 static CACHE: Mutex<std::collections::BTreeMap<&'static str, String>> = Mutex::new(std::collections::BTreeMap::new());
 
@@ -60,6 +88,49 @@ fn parse_playlist(json: &str) -> Vec<(String, String)> {
             (s("filename"), s("title"))
         })
         .collect()
+}
+
+/// One entry of mpv's `track-list`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    /// "video" | "audio" | "sub"
+    pub kind: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub selected: bool,
+}
+
+fn parse_tracks(json: &str) -> Vec<Track> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+    v.iter()
+        .map(|e| {
+            let s = |k: &str| e.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(str::to_string);
+            Track {
+                id: e.get("id").and_then(|x| x.as_i64()).unwrap_or(0),
+                kind: s("type").unwrap_or_default(),
+                title: s("title"),
+                lang: s("lang"),
+                selected: e.get("selected").and_then(|x| x.as_bool()).unwrap_or(false),
+            }
+        })
+        .collect()
+}
+
+/// Chapter titles from `chapter-list` ("" where a chapter has none).
+fn parse_chapters(json: &str) -> Vec<String> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+    v.iter().map(|e| e.get("title").and_then(|x| x.as_str()).unwrap_or_default().to_string()).collect()
+}
+
+/// `parse(json)` of an observed list property, redone only when mpv sends a new value: widgets
+/// ask every frame.
+fn parsed<T: Clone>(slot: &Mutex<(String, Vec<T>)>, json: String, parse: fn(&str) -> Vec<T>) -> Vec<T> {
+    let mut cache = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.0 != json {
+        *cache = (json.clone(), parse(&json));
+    }
+    cache.1.clone()
 }
 
 /// Some(value) for an observed property (None inside = currently unavailable); None = not observed.
@@ -224,12 +295,19 @@ impl Mpv {
     /// once per change: several widgets ask every frame.
     pub fn playlist_entries(&self) -> Vec<(String, String)> {
         static PARSED: Mutex<(String, Vec<(String, String)>)> = Mutex::new((String::new(), Vec::new()));
-        let json = self.get_string("playlist").unwrap_or_default();
-        let mut cache = PARSED.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.0 != json {
-            *cache = (json.clone(), parse_playlist(&json));
-        }
-        cache.1.clone()
+        parsed(&PARSED, self.get_string("playlist").unwrap_or_default(), parse_playlist)
+    }
+
+    /// The current file's tracks, from the observed `track-list`.
+    pub fn tracks(&self) -> Vec<Track> {
+        static PARSED: Mutex<(String, Vec<Track>)> = Mutex::new((String::new(), Vec::new()));
+        parsed(&PARSED, self.get_string("track-list").unwrap_or_default(), parse_tracks)
+    }
+
+    /// The current file's chapter titles, from the observed `chapter-list`.
+    pub fn chapter_titles(&self) -> Vec<String> {
+        static PARSED: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+        parsed(&PARSED, self.get_string("chapter-list").unwrap_or_default(), parse_chapters)
     }
 
     /// mpv messages sent to the app log: warnings and up, or everything verbose (Settings › Logs).
@@ -270,11 +348,9 @@ impl Mpv {
         unsafe { mpv_set_property(self.0, n.as_ptr(), mpv_format_MPV_FORMAT_NODE, &mut node as *mut _ as *mut c_void) };
     }
 
-    /// Clear per-stream state a source plugin may have set (headers, UA, forced title).
+    /// Clear per-stream state a source plugin may have set (forced title, work after load).
+    /// Headers are per-file options (see the on_load hook), so there's nothing global to undo.
     pub fn reset_stream_opts(&self) {
-        self.set_str("user-agent", "libmpv");
-        self.set_str("referrer", "");
-        self.set_str_list("http-header-fields", &[]);
         self.set_str("force-media-title", "");
         *self.1.lock().unwrap_or_else(PoisonError::into_inner) = AfterLoad::default();
     }
@@ -296,15 +372,7 @@ impl Mpv {
     /// Play a stream resolved by a source plugin. Only validated fields reach mpv, all via properties.
     pub fn play_stream(&self, pb: &sources::Playback) {
         self.reset_stream_opts();
-        let mut extra = Vec::new();
-        for (k, v) in &pb.headers {
-            match k.to_ascii_lowercase().as_str() {
-                "user-agent" => self.set_str("user-agent", v),
-                "referer" | "referrer" => self.set_str("referrer", v),
-                _ => extra.push(format!("{k}: {v}")),
-            }
-        }
-        self.set_str_list("http-header-fields", &extra);
+        set_headers(&pb.url, &pb.headers);
         if let Some(t) = &pb.title {
             self.set_str("force-media-title", t);
         }
@@ -313,23 +381,11 @@ impl Mpv {
         self.cmd(&["set", "pause", "no"]);
     }
 
-    /// Append a resolved stream to the playlist with its headers/title as *per-file* options
-    /// (`loadfile url append-play -1 {opts}` via the node API: each option is its own map key).
+    /// Append a resolved stream to the playlist, its title as a *per-file* option
+    /// (`loadfile url append-play -1 {opts}` via the node API). Headers: the on_load hook.
     pub fn append_stream(&self, pb: &sources::Playback) {
+        set_headers(&pb.url, &pb.headers);
         let mut opts: Vec<(&str, String)> = Vec::new();
-        let mut extra = Vec::new();
-        for (k, v) in &pb.headers {
-            match k.to_ascii_lowercase().as_str() {
-                "user-agent" => opts.push(("user-agent", v.clone())),
-                "referer" | "referrer" => opts.push(("referrer", v.clone())),
-                // ponytail: string-list option value splits on ','; such headers are skipped here (play_stream sets them exactly).
-                _ if v.contains(',') => log::warn("append", &format!("skipped header {k} (contains ',')")),
-                _ => extra.push(format!("{k}: {v}")),
-            }
-        }
-        if !extra.is_empty() {
-            opts.push(("http-header-fields", extra.join(",")));
-        }
         if let Some(t) = &pb.title {
             opts.push(("force-media-title", t.clone()));
         }
@@ -377,11 +433,37 @@ impl Mpv {
     }
 }
 
+impl Mpv {
+    /// on_load hook: give the file that's about to open the headers remembered for its URL, as
+    /// file-local options (gone when the file ends). Runs on the event thread; mpv waits for it.
+    fn apply_headers(&self) {
+        let Some(url) = self.get_string("stream-open-filename") else { return };
+        let headers = headers(&url);
+        if headers.is_empty() {
+            return;
+        }
+        let mut extra = Vec::new();
+        for (k, v) in &headers {
+            match k.to_ascii_lowercase().as_str() {
+                "user-agent" => self.set_str("file-local-options/user-agent", v),
+                "referer" | "referrer" => self.set_str("file-local-options/referrer", v),
+                _ => extra.push(format!("{k}: {v}")),
+            }
+        }
+        // A node list: each header stays one item, commas in values included.
+        self.set_str_list("file-local-options/http-header-fields", &extra);
+    }
+}
+
 impl Drop for Mpv {
     fn drop(&mut self) {
         unsafe { mpv_terminate_destroy(self.0) };
     }
 }
+
+/// Set on MPV_EVENT_SHUTDOWN: the render thread frees its context and ends (render.h: the context
+/// must be freed before the core is destroyed).
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Window size in physical pixels (w << 32 | h), written by the UI tick. The render thread fits the
 /// video into it: a 4K frame shown in an 1100 px window is ~33 MB of wasted work per frame otherwise.
@@ -423,6 +505,7 @@ pub(crate) fn spawn_event_thread(mpv: Arc<Mpv>, size: VideoSize, latest: Latest,
     unsafe {
         let level = if std::env::var_os("ZYM_DEBUG").is_some() { c"v" } else { c"warn" };
         mpv_request_log_messages(mpv.0, level.as_ptr());
+        mpv_hook_add(mpv.0, 0, c"on_load".as_ptr(), 0);
         mpv_observe_property(mpv.0, 0, c"dwidth".as_ptr(), mpv_format_MPV_FORMAT_INT64);
         mpv_observe_property(mpv.0, 0, c"dheight".as_ptr(), mpv_format_MPV_FORMAT_INT64);
         for name in OBSERVED {
@@ -435,10 +518,23 @@ pub(crate) fn spawn_event_thread(mpv: Arc<Mpv>, size: VideoSize, latest: Latest,
         loop {
             let ev = &*mpv_wait_event(mpv.0, -1.0);
             match ev.event_id {
-                mpv_event_id_MPV_EVENT_SHUTDOWN => break,
+                mpv_event_id_MPV_EVENT_SHUTDOWN => {
+                    SHUTDOWN.store(true, Ordering::Relaxed);
+                    wake(wake_render); // so the render thread frees its context
+                    break;
+                }
+                mpv_event_id_MPV_EVENT_HOOK => {
+                    let hook = &*(ev.data as *const mpv_event_hook);
+                    mpv.apply_headers();
+                    mpv_hook_continue(mpv.0, hook.id); // always: mpv waits for it
+                }
                 mpv_event_id_MPV_EVENT_START_FILE => {
-                    latest.lock().unwrap_or_else(PoisonError::into_inner).take(); // old file's last frame
+                    // Under the frame lock: the render thread checks HOLD_FRAMES under it too, so a
+                    // frame it renders for the old file can't land after the take below.
+                    let mut frame = latest.lock().unwrap_or_else(PoisonError::into_inner);
                     HOLD_FRAMES.store(HOLD_ON, Ordering::Relaxed);
+                    frame.take(); // old file's last frame
+                    drop(frame);
                     NEW_FILE.store(true, Ordering::Relaxed);
                     *LAST_ERROR.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 }
@@ -537,6 +633,10 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
                 }
                 *flag = false;
             }
+            if SHUTDOWN.load(Ordering::Relaxed) {
+                mpv_render_context_free(rctx);
+                return;
+            }
             match HOLD_FRAMES.load(Ordering::Relaxed) {
                 HOLD_SHOW_LAST => {
                     HOLD_FRAMES.store(HOLD_OFF, Ordering::Relaxed);
@@ -588,15 +688,16 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
             for px in buf.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
+            let mut frame = latest.lock().unwrap_or_else(PoisonError::into_inner); // see START_FILE
             if HOLD_FRAMES.load(Ordering::Relaxed) == HOLD_ON {
+                drop(frame);
                 // Maybe the old file's picture, redrawn while the next one opens; maybe the new file's first.
                 if let Some((_, _, b)) = held.replace((w, h, buf)) {
                     spare = Some(b);
                 }
                 continue;
             }
-            let skipped = latest.lock().unwrap_or_else(PoisonError::into_inner).replace((w, h, buf));
-            spare = skipped.map(|(_, _, b)| b);
+            spare = frame.replace((w, h, buf)).map(|(_, _, b)| b);
         }
     });
 }
@@ -606,13 +707,18 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
 mod cache_tests {
     #[test]
     fn observed_props_come_from_cache() {
-        assert_eq!(super::cached("sub-delay"), None, "not observed: read from mpv");
+        assert_eq!(super::cached("vf"), None, "not observed: read from mpv");
         assert_eq!(super::cached("volume"), Some(None), "observed, no value yet");
         super::CACHE.lock().unwrap().insert("volume", "80.000000".into());
         assert_eq!(super::cached("volume"), Some(Some("80.000000".into())));
         let pl = super::parse_playlist(r#"[{"filename":"/a.mkv","current":true,"id":1},{"filename":"https://x","title":"X","id":2}]"#);
         assert_eq!(pl, [("/a.mkv".to_string(), String::new()), ("https://x".to_string(), "X".to_string())]);
         assert!(super::parse_playlist("").is_empty());
+        let tracks = super::parse_tracks(r#"[{"id":1,"type":"video","selected":true},{"id":2,"type":"audio","title":"Commentary","lang":"eng","selected":false},{"id":1,"type":"sub","lang":""}]"#);
+        assert_eq!(tracks[1], super::Track { id: 2, kind: "audio".into(), title: Some("Commentary".into()), lang: Some("eng".into()), selected: false });
+        assert_eq!((tracks[0].selected, tracks[2].kind.as_str(), &tracks[2].lang), (true, "sub", &None), "empty lang = none");
+        assert_eq!(super::parse_chapters(r#"[{"title":"Intro","time":0.0},{"time":61.5}]"#), ["Intro", ""]);
+        assert!(super::parse_tracks("").is_empty() && super::parse_chapters("").is_empty());
         assert_eq!(super::rotation_filter(0), "");
         assert_eq!(super::rotation_filter(90 + 270), "", "metadata + user wrap around");
         assert_eq!(super::rotation_filter(-90), "transpose=cclock");
@@ -645,5 +751,68 @@ mod redact_tests {
         assert_eq!(super::redact(r#"["loadfile", "ftp://me:pa/ss@nas/a.mkv"]"#), r#"["loadfile", "ftp://me:***@nas/a.mkv"]"#);
         assert_eq!(super::redact("ftp://me:a/b/c@nas/x"), "ftp://me:***@nas/x");
         assert_eq!(super::redact(r#"["a", "http://h/x@y", "sftp://u:p@[::1]:22/z"]"#), r#"["a", "http://h/x@y", "sftp://u:***@[::1]:22/z"]"#);
+    }
+}
+
+#[cfg(test)]
+mod header_hook_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// HTTP server answering 404 to everything; sends each request head down the channel.
+    fn server() -> (u16, std::sync::mpsc::Receiver<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).ok();
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        (port, rx)
+    }
+
+    /// Real libmpv: the on_load hook sends a URL's remembered headers, and only to that URL.
+    #[test]
+    fn on_load_hook_sends_remembered_headers() {
+        let h = unsafe { mpv_create() };
+        assert!(!h.is_null());
+        let mpv = Arc::new(Mpv(h, Mutex::default()));
+        for (k, v) in [("vo", "null"), ("ao", "null"), ("idle", "yes"), ("ytdl", "no")] {
+            mpv.opt(k, v);
+        }
+        assert!(unsafe { mpv_initialize(h) } >= 0);
+        let wake: &'static Wake = Box::leak(Box::new((Mutex::new(false), Condvar::new())));
+        spawn_event_thread(mpv.clone(), Arc::default(), Arc::default(), wake);
+
+        let (port, rx) = server();
+        let with = format!("http://127.0.0.1:{port}/with.mkv");
+        set_headers(&with, &std::collections::BTreeMap::from([
+            ("Authorization".to_string(), "Basic YTpi".to_string()),
+            ("User-Agent".to_string(), "ZymTest/1".to_string()),
+            ("X-List".to_string(), "a, b".to_string()),
+            ("Bad\r\nInjected".to_string(), "x".to_string()), // dropped
+        ]));
+        let wait = || rx.recv_timeout(Duration::from_secs(10)).expect("mpv made no request");
+
+        mpv.cmd(&["loadfile", &with, "replace"]);
+        let req = wait();
+        assert!(req.starts_with("GET /with.mkv"), "{req}");
+        assert!(req.contains("Authorization: Basic YTpi\r\n"), "{req}");
+        assert!(req.contains("User-Agent: ZymTest/1\r\n"), "{req}");
+        assert!(req.contains("X-List: a, b\r\n"), "comma kept in one header: {req}");
+        assert!(!req.contains("Injected"), "{req}");
+
+        // Another URL right after: file-local options are gone, nothing leaks to it.
+        mpv.cmd(&["loadfile", &format!("http://127.0.0.1:{port}/plain.mkv"), "replace"]);
+        let mut req = wait();
+        while !req.contains("/plain.mkv") {
+            req = wait(); // mpv may retry the first URL
+        }
+        assert!(!req.contains("Authorization") && !req.contains("ZymTest"), "{req}");
+        mpv.cmd(&["quit"]);
     }
 }
