@@ -288,6 +288,12 @@ pub struct Player {
     stopped_at: Option<i64>,
     /// Title of the stream a content plugin is resolving for playback (shown as a badge over the video).
     pub opening: Option<String>,
+    /// Settings › mpv › Remember my choices (see settings::Remembered).
+    pub remember: bool,
+    /// What's saved as "remembered" (None = nothing yet / save the current choices).
+    pub saved_choices: Option<settings::Remembered>,
+    /// When the choices first differed from what's saved (save a second later).
+    pub choices_changed: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -384,6 +390,7 @@ impl Player {
         // ponytail: 60Hz poll; swap for a channel + cx.notify from the render thread if it matters.
         cx.on_app_quit(move |this, _| {
             this.save_position();
+            this.remember_choices(true);
             // Stop mpv before the process exits: its decoder threads keep running otherwise, and libc's
             // exit handlers (NVDEC/CUDA teardown) pull the GPU out from under them -> segfault on quit.
             // The core uninits playback before MPV_EVENT_SHUTDOWN, which ends the event thread.
@@ -449,7 +456,12 @@ impl Player {
             add_popup: false,
             stopped_at: None,
             opening: None,
+            remember: settings::player_prefs().remember,
+            saved_choices: None,
+            choices_changed: None,
         };
+        let mut player = player;
+        player.restore_choices();
         {
             spawn_watchdog();
         }
@@ -558,6 +570,7 @@ impl Player {
         }
         self.update_visualizer();
         self.update_picture();
+        self.remember_choices(false);
         // Stopped, or now playing audio only: don't leave the last video's frame on screen.
         if (self.mpv.get_flag("idle-active") || self.audio_only())
             && let Some(old) = self.frame.take() {

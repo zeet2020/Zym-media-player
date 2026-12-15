@@ -64,6 +64,29 @@ pub struct PlayerPrefs {
     /// Settings › mpv option values that differ from mpv's defaults (see mpvopts.rs).
     #[serde(default)]
     pub mpv: std::collections::BTreeMap<String, String>,
+    /// Remember volume, picture, equalizer, loudness and subtitle size/position across sessions
+    /// (saved as "remembered", see `Remembered`).
+    #[serde(default = "yes")]
+    pub remember: bool,
+}
+
+/// Choices kept across sessions when `PlayerPrefs::remember` is on. Per-video adjustments (speed,
+/// delays, aspect, zoom, rotation) and mute are deliberately left out: they'd surprise on the next file.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Remembered {
+    pub volume: Option<f64>,
+    /// brightness, contrast, saturation, gamma, hue (crate::PIC_PROPS order), -100..100.
+    pub picture: [i64; 5],
+    /// Name from crate::AUDIO_EQ; "" = Flat.
+    pub eq: String,
+    pub loudnorm: bool,
+    pub sub_scale: Option<f64>,
+    pub sub_pos: Option<f64>,
+}
+
+pub fn remembered() -> Option<Remembered> {
+    get("remembered").and_then(|v| serde_json::from_value(v).ok())
 }
 
 fn yes() -> bool {
@@ -76,7 +99,7 @@ fn best() -> String {
 
 impl Default for PlayerPrefs {
     fn default() -> Self {
-        Self { hwdec: yes(), ytdl: yes(), ytdl_quality: best(), ytdl_path: String::new(), mpv_conf: false, mpv: Default::default() }
+        Self { hwdec: yes(), ytdl: yes(), ytdl_quality: best(), ytdl_path: String::new(), mpv_conf: false, mpv: Default::default(), remember: yes() }
     }
 }
 
@@ -348,6 +371,71 @@ impl Player {
         self.probe_ytdlp(cx);
     }
 
+    /// The choices `Remembered` covers, as they are now. None until mpv has reported its volume
+    /// (just after startup), so half-known state is never saved.
+    fn choices_now(&self) -> Option<Remembered> {
+        let m = &self.mpv;
+        let round2 = |v: f64| (v * 100.).round() / 100.;
+        Some(Remembered {
+            volume: Some(m.get_f64("volume")?.round()),
+            picture: crate::PIC_PROPS.map(|p| m.get_f64(p).unwrap_or(0.).round() as i64),
+            eq: if self.eq == "Flat" { String::new() } else { self.eq.to_string() },
+            loudnorm: m.get_string("af").unwrap_or_default().contains("loudnorm"),
+            sub_scale: m.get_f64("sub-scale").map(round2),
+            sub_pos: m.get_f64("sub-pos").map(f64::round),
+        })
+    }
+
+    /// Startup: put back what was remembered (when the setting is on).
+    pub fn restore_choices(&mut self) {
+        if !self.remember {
+            return;
+        }
+        let Some(r) = remembered() else { return };
+        let m = self.mpv.clone();
+        if let Some(v) = r.volume {
+            m.cmd(&["set", "volume", &v.to_string()]);
+        }
+        for (prop, v) in crate::PIC_PROPS.iter().zip(r.picture).filter(|(_, v)| *v != 0) {
+            m.cmd(&["set", prop, &v.to_string()]); // the tick turns these into the picture filter
+        }
+        if let Some((name, _)) = crate::AUDIO_EQ.iter().find(|(n, _)| *n == r.eq) {
+            self.set_eq(name);
+        }
+        if r.loudnorm {
+            m.cmd(&["af", "add", "@norm:lavfi=[loudnorm]"]);
+        }
+        for (prop, v) in [("sub-scale", r.sub_scale), ("sub-pos", r.sub_pos)] {
+            if let Some(v) = v {
+                m.cmd(&["set", prop, &v.to_string()]);
+            }
+        }
+        self.saved_choices = Some(r);
+    }
+
+    /// Each tick: save the choices a second after they last changed (one write per slider drag),
+    /// or right away when `now` (quitting).
+    pub fn remember_choices(&mut self, now: bool) {
+        let Some(current) = self.choices_now().filter(|_| self.remember) else { return };
+        if self.saved_choices.as_ref() == Some(&current) {
+            self.choices_changed = None;
+            return;
+        }
+        let since = *self.choices_changed.get_or_insert_with(std::time::Instant::now);
+        if now || since.elapsed() >= std::time::Duration::from_secs(1) {
+            put("remembered", serde_json::to_value(&current).unwrap());
+            self.saved_choices = Some(current);
+            self.choices_changed = None;
+        }
+    }
+
+    /// Settings › mpv › Remember my choices.
+    pub fn set_remember(&mut self, on: bool) {
+        self.update_prefs(|p| p.remember = on);
+        self.remember = on;
+        self.saved_choices = None; // turning it on saves the current choices right away
+    }
+
     /// Hardware decoding on/off: applied now and saved. The one setter for every switch of it.
     pub fn set_hwdec(&mut self, on: bool) {
         self.update_prefs(|p| p.hwdec = on);
@@ -605,7 +693,18 @@ impl Player {
             Some(Ok(v)) => div().text_color(t().muted()).child(format!("✓ yt-dlp {v}")),
             Some(Err(e)) => div().text_color(t().error()).child(format!("{e}. Install yt-dlp, or set its path above.")),
         };
+        let remember = s.prefs.remember;
         div()
+            .child(heading("PREFERENCES"))
+            .child(
+                switch_row(
+                    "remember".into(),
+                    "Remember my choices",
+                    Some("Keep volume, picture, equalizer, loudness and subtitle size between sessions."),
+                    remember,
+                )
+                .on_click(cx.listener(move |this, _, _, _| this.set_remember(!remember))),
+            )
             .child(heading("DECODING"))
             .child(
                 switch_row("hwdec".into(), "Hardware decoding", Some("Decode video on the GPU. Turn off if video shows glitches or green frames."), on)
@@ -688,6 +787,17 @@ mod tests {
         assert!(p.hwdec, "missing hwdec -> on");
         assert_eq!(super::hwdec_value(false), "no");
         assert!(!super::hwdec_value(true).contains("vulkan") && !super::hwdec_value(true).contains("auto"));
+    }
+
+    #[test]
+    fn remembered_round_trip() {
+        let p: super::PlayerPrefs = serde_json::from_str("{}").unwrap();
+        assert!(p.remember, "on by default, also for old settings files");
+        let r = super::Remembered { volume: Some(55.), picture: [5, 10, 25, 0, 0], eq: "Rock".into(), loudnorm: true, sub_scale: Some(1.25), sub_pos: Some(90.) };
+        let back: super::Remembered = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        let partial: super::Remembered = serde_json::from_str(r#"{"volume": 70}"#).unwrap();
+        assert_eq!((partial.volume, partial.picture, partial.eq.as_str()), (Some(70.), [0; 5], ""), "missing fields default");
     }
 
     #[test]
