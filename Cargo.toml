@@ -1,6 +1,6 @@
 [package]
 name = "zym-media-player"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 description = "Zym Media Player — a lightweight media player built on mpv and GPUI"

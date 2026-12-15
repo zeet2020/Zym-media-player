@@ -3,3 +3,5 @@ target/
 # Editor swap/backup files
 *.swp
 *~
+# Packages built locally (cargo deb / generate-rpm)
+dist/
