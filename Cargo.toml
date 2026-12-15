@@ -2,16 +2,18 @@
 name = "zym-media-player"
 version = "0.1.4"
 edition = "2024"
-rust-version = "1.93"
+rust-version = "1.100"
 description = "Zym Media Player — a lightweight media player built on mpv and GPUI"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/zeet2020/Zym-media-player"
 
 [dependencies]
 anyhow = "1"
-extism = "~1.13"  # 1.14+ pulls wasmtime needing Rust > 1.93
+extism = "~1.13"  # vendor/extism patches 1.13 (PROPFIND); recheck that patch before upgrading
 futures = "0.3"
-gpui = "0.2"
+gpui = "0.3"
+# 0.3 moved the platform backends out of gpui; Linux needs its features turned on explicitly.
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 log = "0.4"  # facade GPUI logs through; forwarded to the app log (log.rs)
 image = { version = "0.25", default-features = false }
 libmpv2-sys = "4.0.1"
@@ -25,9 +27,7 @@ tokio = { version = "1.54.1", features = ["rt", "net", "time", "sync"] }
 ureq = "3"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 
-# gpui 0.2.2 -> zed-async-tar -> xattr 0.2.3 breaks on libc >= 0.2.191 (ENOATTR removed)
 [patch.crates-io]
-xattr = { path = "vendor/xattr" }
 # extism 1.13's HTTP host fn rejects non-standard methods (PROPFIND) via ureq 3 defaults; 2-line patch.
 extism = { path = "vendor/extism" }
 

@@ -522,7 +522,7 @@ impl Player {
                     .p_2()
                     .rounded_md()
                     .bg(t().field())
-                    .font_family("monospace")
+                    .font_family(crate::mono_font())
                     .text_xs()
                     .when(lines.is_empty(), |d| d.child(div().text_color(t().muted()).child("Nothing logged yet.")))
                     .children(lines.into_iter().map(|l| {

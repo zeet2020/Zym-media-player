@@ -503,7 +503,7 @@ impl Player {
             }))
             .child(div().flex_1().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
             .when(browsing && src.as_ref().is_some_and(|s| s.has("search")), |d| {
-                d.child(div().w(px(220.)).min_w(px(90.)).flex_shrink().child(self.text_box(Field::Search, &ex.search, "Search…  (Enter)", false, cx)))
+                d.child(div().w(px(220.)).min_w(px(90.)).flex_shrink_1().child(self.text_box(Field::Search, &ex.search, "Search…  (Enter)", false, cx)))
             })
             // Gear: manage this plugin's connections (list + add); toggles back to browsing.
             .child(

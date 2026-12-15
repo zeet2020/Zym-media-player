@@ -17,7 +17,7 @@ GPUI; playback is handled by libmpv, so it plays anything mpv plays.
 
 ## Build (Ubuntu)
 
-Needs Rust 1.93+, `libmpv-dev`, and GPUI's usual X11/Wayland/Vulkan development packages.
+Needs Rust 1.100+ (GPUI tracks the latest stable), `libmpv-dev`, and GPUI's usual X11/Wayland/Vulkan development packages.
 
 ```sh
 sudo apt install libmpv-dev

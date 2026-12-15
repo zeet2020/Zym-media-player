@@ -32,8 +32,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Application, AssetSource, Bounds, ClickEvent, ExternalPaths, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, RenderImage, ScrollWheelEvent, SharedString, Stateful, Timer,
+    App, AssetSource, Bounds, ClickEvent, ExternalPaths, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, RenderImage, ScrollEvent, SharedString, Stateful,
     Window, WindowBounds, WindowOptions, div, img, linear_color_stop, linear_gradient, prelude::*,
     px, relative, rgb, rgba, size, svg,
 };
@@ -186,6 +186,30 @@ fn main_poll_fds(tid: u32) -> String {
         let _ = tid;
         "?".into()
     }
+}
+
+/// UI font families: (sans for everything, or None = GPUI's default; monospace for the log view).
+static FONTS: std::sync::OnceLock<(Option<SharedString>, SharedString)> = std::sync::OnceLock::new();
+
+/// GPUI 0.3 on Linux draws the UI in "IBM Plex Sans" and has no generic "monospace"; on a desktop
+/// without those, text falls back haphazardly. Use the families fontconfig picks for the desktop's
+/// sans-serif / monospace instead (only if GPUI can load them). `fc` = fontconfig's answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only Linux needs a substitute
+fn pick_fonts(installed: &[String], fc: impl Fn(&str) -> Option<String>) -> (Option<SharedString>, SharedString) {
+    let usable = |generic: &str| fc(generic).filter(|f| installed.contains(f));
+    let sans = if installed.iter().any(|f| f == "IBM Plex Sans") { None } else { usable("sans-serif").map(Into::into) };
+    (sans, usable("monospace").map_or_else(|| "monospace".into(), Into::into))
+}
+
+#[cfg(target_os = "linux")]
+fn fontconfig_family(generic: &str) -> Option<String> {
+    let out = std::process::Command::new("fc-match").args(["-f", "%{family[0]}", generic]).output().ok()?;
+    String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Monospace family for the log view.
+pub fn mono_font() -> SharedString {
+    FONTS.get().map_or_else(|| "monospace".into(), |f| f.1.clone())
 }
 
 /// <config>/zym-player — %APPDATA% on Windows, $XDG_CONFIG_HOME or ~/.config elsewhere. Settings,
@@ -374,7 +398,7 @@ impl Player {
         })
         .detach();
         cx.spawn_in(window, async move |this, cx| loop {
-            Timer::after(Duration::from_millis(16)).await;
+            cx.background_executor().timer(Duration::from_millis(16)).await;
             if let Err(e) = this.update_in(cx, |p, window, cx| p.tick(window, cx)) {
                 // Only a dropped player ends the loop; anything else is logged and retried.
                 if this.upgrade().is_none() {
@@ -386,7 +410,7 @@ impl Player {
         .detach();
 
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let player = Self {
             mpv,
             latest,
@@ -432,7 +456,7 @@ impl Player {
         // Debug: play a source item through the same path as a click, no input needed. Value = item id.
         if let Ok(id) = std::env::var("ZYM_DEBUG_AUTOPLAY") {
             cx.spawn(async move |this, cx| {
-                Timer::after(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(2)).await;
                 this.update(cx, |p, cx| p.debug_play(id, cx)).ok();
             })
             .detach();
@@ -1346,7 +1370,7 @@ impl Render for Player {
                 }
             }))
             .child(match &self.frame {
-                // Not an `if let` guard: CI builds with Rust 1.93, where those aren't stable yet.
+                // A plain guard: the arm only needs to know a load is in progress.
                 _ if loading.is_some() => div()
                     .flex()
                     .flex_col()
@@ -1471,7 +1495,7 @@ impl Render for Player {
             .items_end()
             .gap(px(2.))
             .h(px(18.)) // same height as the icons so the meter sits on the icon line
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| {
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, _| {
                 // 5 per wheel notch (one 20 px line); a touchpad's many small deltas add up to the same.
                 let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
                 this.mpv.cmd(&["add", "volume", &format!("{:.2}", dy / 4.)]);
@@ -1716,6 +1740,7 @@ impl Render for Player {
             .relative()
             .size_full()
             .bg(rgb(0x000000))
+            .when_some(FONTS.get().and_then(|f| f.0.clone()), |d, family| d.font_family(family))
             .text_color(t().fg())
             .text_sm()
             .on_key_down(cx.listener(Self::on_key))
@@ -1842,22 +1867,33 @@ fn main() {
         default_hook(info);
     }));
     theme::load();
-    Application::new().with_assets(Assets).with_http_client(Arc::new(sources::ImageFetcher)).run(move |cx: &mut App| {
+    // GPUI 0.3: the platform backend (Wayland/X11, Windows) comes from gpui_platform.
+    gpui_platform::application().with_assets(Assets).with_http_client(Arc::new(sources::ImageFetcher)).run(move |cx: &mut App| {
+        #[cfg(target_os = "linux")]
+        FONTS.get_or_init(|| pick_fonts(&cx.text_system().all_font_names(), fontconfig_family));
         let bounds = Bounds::centered(None, size(px(1100.), px(650.)), cx);
-        cx.open_window(
+        let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("zym-media-player".into()), // matches zym-media-player.desktop -> dock/taskbar icon on Linux
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| Player::new(files, window, cx)),
-        )
-        .unwrap();
+        );
+        // Opening is async since GPUI 0.3 (dropping the task would cancel it). No window = nothing
+        // to show: log why and quit instead of idling invisibly.
+        cx.spawn(async move |cx| {
+            if let Err(e) = opening.await {
+                log::error("window", &format!("couldn't open the window: {e:#}"));
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         // Closing the window ends the app. Quit on the next loop turn: quitting inside the X11 close
         // handler re-borrows GPUI's X11 state ("RefCell already borrowed" panic).
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             cx.spawn(async move |cx| {
-                cx.update(|cx| cx.quit()).ok();
+                cx.update(|cx| cx.quit());
             })
             .detach();
         })
@@ -1870,6 +1906,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fonts_follow_fontconfig_when_plex_is_missing() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fc = |g: &str| Some(if g == "sans-serif" { "Noto Sans" } else { "DejaVu Sans Mono" }.to_string());
+        let (sans, mono) = super::pick_fonts(&names(&["DejaVu Sans Mono", "Noto Sans"]), fc);
+        assert_eq!((sans.as_deref(), mono.as_ref()), (Some("Noto Sans"), "DejaVu Sans Mono"));
+        let (sans, _) = super::pick_fonts(&names(&["IBM Plex Sans", "Noto Sans"]), fc);
+        assert_eq!(sans, None, "GPUI's own font is there: keep it");
+        let (sans, mono) = super::pick_fonts(&names(&["Ubuntu"]), fc);
+        assert_eq!((sans, mono.as_ref()), (None, "monospace"), "fontconfig's pick isn't loadable: no override");
+        let (sans, _) = super::pick_fonts(&names(&["Noto Sans"]), |_| None);
+        assert_eq!(sans, None, "no fontconfig");
+    }
+
     #[test]
     fn decoder_note_explains_fallback() {
         use super::decoder_note as n;

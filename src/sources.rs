@@ -552,10 +552,6 @@ fn sort_by_order(list: &mut [Arc<Installed>], order: &[String]) {
 pub struct ImageFetcher;
 
 impl gpui::http_client::HttpClient for ImageFetcher {
-    fn type_name(&self) -> &'static str {
-        "zym-image-fetcher"
-    }
-
     fn user_agent(&self) -> Option<&gpui::http_client::http::HeaderValue> {
         None
     }
