@@ -40,6 +40,10 @@ codegen-units = 1
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.20"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+glow = "0.16"
+khronos-egl = { version = "6", features = ["dynamic"] }
+
 # Linux packages (built in .github/workflows/release.yml).
 [package.metadata.deb]
 maintainer = "Zym Media Player"

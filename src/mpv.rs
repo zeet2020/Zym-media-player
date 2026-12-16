@@ -469,13 +469,14 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// video into it: a 4K frame shown in an 1100 px window is ~33 MB of wasted work per frame otherwise.
 pub(crate) static VIEW_PX: AtomicU64 = AtomicU64::new(0);
 
-/// Aspect-fit (w, h) into the view box, never upscaling. Unknown view (0) -> native size.
-fn fit_to_view(w: u32, h: u32, view: u64) -> (u32, u32) {
+/// Aspect-fit (w, h) into the view box, upscaling only if asked. Unknown view (0) -> native size.
+fn fit_to_view(w: u32, h: u32, view: u64, upscale: bool) -> (u32, u32) {
     let (vw, vh) = ((view >> 32) as f64, (view & 0xffff_ffff) as f64);
     if vw < 1.0 || vh < 1.0 {
         return (w, h);
     }
-    let scale = (vw / w as f64).min(vh / h as f64).min(1.0);
+    let scale = (vw / w as f64).min(vh / h as f64);
+    let scale = if upscale { scale } else { scale.min(1.0) };
     (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1))
 }
 
@@ -599,22 +600,53 @@ pub(crate) fn spawn_event_thread(mpv: Arc<Mpv>, size: VideoSize, latest: Latest,
     })
 }
 
-pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize, wake_me: &'static Wake) {
-    // Create the context before returning: a file whose VO initialises before it exists fails with
-    // "No render context set" and plays without video. Callers should spawn this before any loadfile.
-    let rctx = unsafe {
+fn sw_context(mpv: *mut mpv_handle) -> *mut mpv_render_context {
+    unsafe {
         let mut api = *MPV_RENDER_API_TYPE_SW;
         let mut params = [
             mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE, data: api.as_mut_ptr() as *mut c_void },
             mpv_render_param { type_: 0, data: std::ptr::null_mut() },
         ];
         let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-        assert!(mpv_render_context_create(&mut rctx, mpv.0, params.as_mut_ptr()) >= 0, "sw render ctx failed");
-        mpv_render_context_set_update_callback(rctx, Some(on_update), wake_me as *const Wake as *mut c_void);
-        rctx as usize // raw pointers aren't Send; only this thread uses it from here on
-    };
+        assert!(mpv_render_context_create(&mut rctx, mpv, params.as_mut_ptr()) >= 0, "sw render ctx failed");
+        rctx
+    }
+}
+
+/// OpenGL (mpv's GPU renderer, read back) unless ZYM_RENDER=sw or GL setup fails; then software.
+#[cfg(target_os = "linux")]
+fn gl_context(mpv: *mut mpv_handle) -> Option<(crate::glrender::Gl, *mut mpv_render_context)> {
+    if std::env::var("ZYM_RENDER").is_ok_and(|v| v == "sw") {
+        return None;
+    }
+    let gl = crate::glrender::Gl::new().map_err(|e| log::error("render", &format!("OpenGL unavailable, using software: {e}"))).ok()?;
+    match gl.create_mpv_context(mpv) {
+        Ok(rctx) => {
+            log::info("render", &format!("OpenGL: {}", gl.describe()));
+            Some((gl, rctx))
+        }
+        Err(r) => {
+            log::error("render", &format!("mpv OpenGL context failed, using software: {}", mpv_error_str(r)));
+            None
+        }
+    }
+}
+
+pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize, wake_me: &'static Wake) {
+    // Create the context before returning: a file whose VO initialises before it exists fails with
+    // "No render context set" and plays without video. Callers should spawn this before any loadfile.
+    // Created on the render thread itself: a GL context is current on one thread only.
+    let (ready, wait) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
-        let rctx = rctx as *mut mpv_render_context;
+        #[cfg(target_os = "linux")]
+        let (mut gl, rctx) = match gl_context(mpv.0) {
+            Some((g, r)) => (Some(g), r),
+            None => (None, sw_context(mpv.0)),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let rctx = sw_context(mpv.0);
+        mpv_render_context_set_update_callback(rctx, Some(on_update), wake_me as *const Wake as *mut c_void);
+        ready.send(()).ok();
 
         let fmt = c"bgr0"; // GPUI's atlas wants BGRA
         let mut pending = false; // mpv has a frame for us that we haven't rendered yet
@@ -634,7 +666,7 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
                 *flag = false;
             }
             if SHUTDOWN.load(Ordering::Relaxed) {
-                mpv_render_context_free(rctx);
+                mpv_render_context_free(rctx); // before the GL context goes (gl drops after)
                 return;
             }
             match HOLD_FRAMES.load(Ordering::Relaxed) {
@@ -654,7 +686,11 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
             if !pending || packed == 0 {
                 continue;
             }
-            let (w, h) = fit_to_view((packed >> 32) as u32, packed as u32, VIEW_PX.load(Ordering::Relaxed));
+            #[cfg(target_os = "linux")]
+            let upscale = gl.is_some(); // mpv's GPU scaler beats GPUI's stretch; sw upscaling costs CPU
+            #[cfg(not(target_os = "linux"))]
+            let upscale = false;
+            let (w, h) = fit_to_view((packed >> 32) as u32, packed as u32, VIEW_PX.load(Ordering::Relaxed), upscale);
             let mut dims = [w as i32, h as i32];
             let mut stride = (w * 4) as usize;
             let n = stride * h as usize;
@@ -668,6 +704,18 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
                 }
                 _ => Vec::with_capacity(n),
             };
+            #[cfg(target_os = "linux")]
+            if let Some(gl) = gl.as_mut() {
+                buf.set_len(n); // SAFETY: read_pixels writes all w*h*4 bytes (pack alignment 4)
+                let r = gl.render(rctx, w as i32, h as i32, &mut buf);
+                pending = false;
+                if r < 0 {
+                    log::error("render", &format!("render failed: {}", mpv_error_str(r)));
+                    continue;
+                }
+                publish(&latest, &mut held, &mut spare, (w, h, buf));
+                continue;
+            }
             let mut params = [
                 mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE, data: dims.as_mut_ptr() as *mut c_void },
                 mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
@@ -688,18 +736,24 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
             for px in buf.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
-            let mut frame = latest.lock().unwrap_or_else(PoisonError::into_inner); // see START_FILE
-            if HOLD_FRAMES.load(Ordering::Relaxed) == HOLD_ON {
-                drop(frame);
-                // Maybe the old file's picture, redrawn while the next one opens; maybe the new file's first.
-                if let Some((_, _, b)) = held.replace((w, h, buf)) {
-                    spare = Some(b);
-                }
-                continue;
-            }
-            spare = frame.replace((w, h, buf)).map(|(_, _, b)| b);
+            publish(&latest, &mut held, &mut spare, (w, h, buf));
         }
     });
+    wait.recv().expect("render thread died before creating its context");
+}
+
+/// Hand a rendered frame to the UI, or keep it back while HOLD_FRAMES is on.
+fn publish(latest: &Latest, held: &mut Option<(u32, u32, Vec<u8>)>, spare: &mut Option<Vec<u8>>, f: (u32, u32, Vec<u8>)) {
+    let mut frame = latest.lock().unwrap_or_else(PoisonError::into_inner); // see START_FILE
+    if HOLD_FRAMES.load(Ordering::Relaxed) == HOLD_ON {
+        drop(frame);
+        // Maybe the old file's picture, redrawn while the next one opens; maybe the new file's first.
+        if let Some((_, _, b)) = held.replace(f) {
+            *spare = Some(b);
+        }
+        return;
+    }
+    *spare = frame.replace(f).map(|(_, _, b)| b);
 }
 
 
@@ -733,10 +787,11 @@ mod fit_tests {
     #[test]
     fn fits_without_upscaling() {
         let view = |w: u64, h: u64| w << 32 | h;
-        assert_eq!(fit_to_view(3840, 2160, view(1100, 650)), (1100, 619)); // 4K into small window
-        assert_eq!(fit_to_view(1440, 2560, view(1100, 650)), (366, 650)); // portrait: height-bound
-        assert_eq!(fit_to_view(640, 480, view(2560, 1440)), (640, 480)); // never upscale
-        assert_eq!(fit_to_view(1920, 1080, 0), (1920, 1080)); // unknown view -> native
+        assert_eq!(fit_to_view(3840, 2160, view(1100, 650), false), (1100, 619)); // 4K into small window
+        assert_eq!(fit_to_view(1440, 2560, view(1100, 650), false), (366, 650)); // portrait: height-bound
+        assert_eq!(fit_to_view(640, 480, view(2560, 1440), false), (640, 480)); // sw: never upscale
+        assert_eq!(fit_to_view(640, 480, view(2560, 1440), true), (1920, 1440)); // gl: fill the view
+        assert_eq!(fit_to_view(1920, 1080, 0, false), (1920, 1080)); // unknown view -> native
     }
 }
 

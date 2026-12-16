@@ -5,6 +5,8 @@
 // mpv decodes and renders BGRA frames on a worker thread; GPUI shows the latest one as an image.
 
 mod explorer;
+#[cfg(target_os = "linux")]
+mod glrender;
 mod infocard;
 mod install;
 mod log;
