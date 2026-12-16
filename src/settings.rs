@@ -68,6 +68,9 @@ pub struct PlayerPrefs {
     /// (saved as "remembered", see `Remembered`).
     #[serde(default = "yes")]
     pub remember: bool,
+    /// Draw video with mpv's GPU renderer (OpenGL, Linux) instead of the software one. Applies at startup.
+    #[serde(default = "yes")]
+    pub gpu_render: bool,
 }
 
 /// Choices kept across sessions when `PlayerPrefs::remember` is on. Per-video adjustments (speed,
@@ -99,7 +102,7 @@ fn best() -> String {
 
 impl Default for PlayerPrefs {
     fn default() -> Self {
-        Self { hwdec: yes(), ytdl: yes(), ytdl_quality: best(), ytdl_path: String::new(), mpv_conf: false, mpv: Default::default(), remember: yes() }
+        Self { hwdec: yes(), ytdl: yes(), ytdl_quality: best(), ytdl_path: String::new(), mpv_conf: false, mpv: Default::default(), remember: yes(), gpu_render: yes() }
     }
 }
 
@@ -706,6 +709,24 @@ impl Player {
                 .on_click(cx.listener(move |this, _, _, _| this.set_remember(!remember))),
             )
             .child(heading("DECODING"))
+            .when(cfg!(target_os = "linux"), |d| {
+                let gpu = s.prefs.gpu_render;
+                d.child(
+                    switch_row(
+                        "gpu_render".into(),
+                        "GPU rendering",
+                        Some(format!(
+                            "mpv's GPU renderer: sharper scaling, correct HDR colours, less CPU. Turn off if video is black or flickers. Applies after restart. In use: {}.",
+                            crate::mpv::renderer()
+                        )
+                        .as_str()),
+                        gpu,
+                    )
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.update_prefs(|p| p.gpu_render = !gpu);
+                    })),
+                )
+            })
             .child(
                 switch_row("hwdec".into(), "Hardware decoding", Some("Decode video on the GPU. Turn off if video shows glitches or green frames."), on)
                     .on_click(cx.listener(move |this, _, _, _| this.set_hwdec(!on))),
@@ -771,6 +792,7 @@ pub fn switch_row(id: String, label: &str, desc: Option<&str>, on: bool) -> Stat
         .child(
             div()
                 .flex_1()
+                .min_w_0() // let long descriptions wrap instead of pushing the switch out
                 .flex()
                 .flex_col()
                 .child(label.to_string())

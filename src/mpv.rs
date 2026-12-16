@@ -613,16 +613,24 @@ fn sw_context(mpv: *mut mpv_handle) -> *mut mpv_render_context {
     }
 }
 
-/// OpenGL (mpv's GPU renderer, read back) unless ZYM_RENDER=sw or GL setup fails; then software.
+/// The renderer in use, for Settings ("software" until the render thread picks one).
+static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn renderer() -> &'static str {
+    RENDERER.get().map_or("software", String::as_str)
+}
+
+/// OpenGL (mpv's GPU renderer, read back) unless Settings turned it off or GL setup fails.
 #[cfg(target_os = "linux")]
 fn gl_context(mpv: *mut mpv_handle) -> Option<(crate::glrender::Gl, *mut mpv_render_context)> {
-    if std::env::var("ZYM_RENDER").is_ok_and(|v| v == "sw") {
+    if !settings::player_prefs().gpu_render {
         return None;
     }
     let gl = crate::glrender::Gl::new().map_err(|e| log::error("render", &format!("OpenGL unavailable, using software: {e}"))).ok()?;
     match gl.create_mpv_context(mpv) {
         Ok(rctx) => {
             log::info("render", &format!("OpenGL: {}", gl.describe()));
+            RENDERER.set(format!("GPU ({})", gl.gpu_name())).ok();
             Some((gl, rctx))
         }
         Err(r) => {

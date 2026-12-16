@@ -49,8 +49,9 @@ khronos-egl = { version = "6", features = ["dynamic"] }
 maintainer = "Zym Media Player"
 section = "video"
 extended-description = "Lightweight media player built on libmpv with a GPUI interface. Plays anything mpv plays; supports mpv scripts and sandboxed WebAssembly content plugins."
-# $auto -> libmpv2, libxcb1, libxkbcommon*; vulkan + wayland-client are dlopen()ed so list them.
-depends = "$auto, libvulkan1, libwayland-client0"
+# $auto -> libmpv2, libxcb1, libxkbcommon*; vulkan, wayland-client and EGL (GPU rendering) are
+# dlopen()ed so list them.
+depends = "$auto, libvulkan1, libwayland-client0, libegl1"
 # Renamed from zym-player (0.1.0): upgrading removes the old package instead of installing beside it.
 conflicts = "zym-player"
 replaces = "zym-player"
@@ -118,3 +119,4 @@ libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libwayland-client = "*"
 vulkan-loader = "*"
+libglvnd-egl = "*"  # GPU rendering (libEGL is dlopen()ed; without it the player falls back to software)

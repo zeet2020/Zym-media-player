@@ -56,8 +56,15 @@ impl Gl {
         Ok(Gl { egl, display, context, surface, gl, fbo, tex, size: (0, 0) })
     }
 
+    /// "GPU name / GL version", for the log.
     pub fn describe(&self) -> String {
         unsafe { format!("{} / {}", self.gl.get_parameter_string(glow::RENDERER), self.gl.get_parameter_string(glow::VERSION)) }
+    }
+
+    /// The GPU's name ("NVIDIA GeForce GTX 970/PCIe/SSE2" -> "NVIDIA GeForce GTX 970").
+    pub fn gpu_name(&self) -> String {
+        let r = unsafe { self.gl.get_parameter_string(glow::RENDERER) };
+        r.split('/').next().unwrap_or(&r).trim().to_string()
     }
 
     /// mpv render context on this GL context (current on the calling thread).
