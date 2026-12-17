@@ -383,7 +383,10 @@ impl Player {
         let size: VideoSize = Arc::default();
         let wake_render: &'static Wake = Box::leak(Box::new((Mutex::new(false), Condvar::new())));
         let mut events = Some(spawn_event_thread(mpv.clone(), size.clone(), latest.clone(), wake_render));
-        spawn_render_thread(mpv.clone(), latest.clone(), size, wake_render);
+        // The render thread wakes the tick as soon as a frame is ready: polling on a 16 ms timer
+        // drifts against 60 fps video (16.7 ms) and drops/doubles a frame every ~0.4 s (judder).
+        let (frame_tx, mut frame_rx) = futures::channel::mpsc::unbounded::<()>();
+        spawn_render_thread(mpv.clone(), latest.clone(), size, wake_render, frame_tx);
         // Only after the render context exists: loading earlier races vo/libmpv ("No render context set").
         for f in &files {
             mpv.load(f, "append-play"); // dirs and .m3u expand natively in mpv
@@ -407,7 +410,9 @@ impl Player {
         })
         .detach();
         cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
+            // A new frame, or 16 ms for fades, the time readout and everything else the tick does.
+            let timer = cx.background_executor().timer(Duration::from_millis(16));
+            futures::future::select(std::pin::pin!(timer), futures::StreamExt::next(&mut frame_rx)).await;
             if let Err(e) = this.update_in(cx, |p, window, cx| p.tick(window, cx)) {
                 // Only a dropped player ends the loop; anything else is logged and retried.
                 if this.upgrade().is_none() {
@@ -553,7 +558,7 @@ impl Player {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+        let beat = HEARTBEAT.fetch_add(1, Ordering::Relaxed);
         theme::resolve(window.appearance());
         let (vs, scale) = (window.viewport_size(), window.scale_factor());
         let (vw, vh) = ((f32::from(vs.width) * scale) as u64, (f32::from(vs.height) * scale) as u64);
@@ -563,9 +568,11 @@ impl Player {
         {
             window.drop_image(old).ok();
         }
+        let mut new_frame = false;
         if let Some((w, h, bytes)) = self.latest.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let buf = ImageBuffer::from_raw(w, h, bytes).expect("frame size");
             let new = Arc::new(RenderImage::new([Frame::new(buf)]));
+            new_frame = true;
             if let Some(old) = self.frame.replace(new) {
                 window.drop_image(old).ok(); // free atlas slot, or GPU memory grows forever
             }
@@ -588,7 +595,13 @@ impl Player {
             window.set_window_title(&if title.as_ref() == APP_NAME { title.to_string() } else { format!("{title} — {APP_NAME}") });
             self.title = title;
         }
-        cx.notify(); // also refreshes time readout + auto-hide
+        // Redraw every tick only while something moves (video, fade, visualizer); otherwise 4x a
+        // second for the time readout, auto-hide and property changes. Input redraws by itself.
+        // A full redraw per 16 ms tick cost ~6% CPU while paused.
+        let fading = self.ui_alpha > 0.0 && self.ui_alpha < 1.0;
+        if new_frame || fading || self.viz.active || beat % 15 == 0 {
+            cx.notify();
+        }
     }
 
     /// (display name, is_current) for each playlist entry.
@@ -1759,8 +1772,9 @@ impl Render for Player {
             .text_color(t().fg())
             .text_sm()
             .on_key_down(cx.listener(Self::on_key))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, _| {
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
                 this.last_move = Instant::now();
+                cx.notify(); // show the controls now, not at the next idle redraw
                 if this.dragging {
                     this.seek_to(Self::seek_frac(e.position.x.into(), window));
                 }

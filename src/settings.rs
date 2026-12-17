@@ -210,10 +210,13 @@ pub fn hwdec_value(on: bool) -> &'static str {
     // and on older cards (GTX 970, driver 580) Vulkan decode faulted the GPU copy engine
     // (kernel "NVRM: Xid 31 ... ENGINE CE2", or VK_ERROR_DEVICE_LOST). APIs that don't exist on
     // this OS are skipped; if none fits the codec, mpv decodes on the CPU.
+    // nvdec/vaapi first: zero-copy into the GPU renderer's OpenGL textures (no GPU -> RAM -> GPU
+    // round trip per frame). mpv only picks them when the renderer has the interop, so the
+    // software renderer falls through to the copy-back decoders.
     if on { HWDEC } else { "no" }
 }
 
-pub const HWDEC: &str = "nvdec-copy,vaapi-copy,d3d11va-copy,videotoolbox-copy";
+pub const HWDEC: &str = "nvdec,vaapi,nvdec-copy,vaapi-copy,d3d11va-copy,videotoolbox-copy";
 
 // ------------------------------------------------------------------ enabled / disabled plugins
 
