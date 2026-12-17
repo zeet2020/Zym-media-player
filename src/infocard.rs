@@ -46,6 +46,11 @@ impl Player {
             (None, Some(d)) => Some(fmt_time(d)),
             _ => None,
         };
+        // Raw mpv names, so "vaapi" (zero-copy) and "vaapi-copy" (copied back through RAM) stay apart.
+        let decoding = s("video-codec").map(|_| match s("hwdec-current").filter(|h| h != "no") {
+            Some(api) => format!("GPU ({api})"),
+            None => "CPU".into(),
+        });
         let video = match (m.get_i64("width"), m.get_i64("height"), s("video-codec")) {
             (Some(w), Some(h), c) => Some(format!("{w}×{h}{}", c.map(|c| format!(" · {}", short_codec(&c))).unwrap_or_default())),
             (_, _, c) => c.map(|c| short_codec(&c)),
@@ -55,6 +60,8 @@ impl Player {
             row("Size", m.get_i64("file-size").filter(|b| *b > 0).map(|b| fmt_size(b as u64))),
             row("Length", length),
             row("Video", video),
+            row("Decoding", decoding),
+            row("Rendering", s("video-codec").map(|_| crate::mpv::renderer())),
             row("Audio", s("audio-codec-name")),
             row("Format", format_name(s("filename").as_deref(), s("file-format").as_deref())),
         ]
@@ -124,7 +131,7 @@ impl Player {
                     .flex()
                     .gap_3()
                     .pt_1()
-                    .child(div().w(px(70.)).flex_none().text_color(t().muted()).child(x.label))
+                    .child(div().w(px(80.)).flex_none().text_color(t().muted()).child(x.label))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(x.value))
             }))
         };

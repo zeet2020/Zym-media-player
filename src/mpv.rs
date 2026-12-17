@@ -623,7 +623,7 @@ static GPU: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
 
 /// The renderer in use, for Settings.
 pub fn renderer() -> String {
-    GPU.get().map_or_else(|| "software".into(), |(name, _)| format!("GPU ({name})"))
+    GPU.get().map_or_else(|| "CPU (software)".into(), |(name, _)| format!("GPU ({name})"))
 }
 
 /// Whether the rendering GPU is NVIDIA's (None: software renderer). Decides the decoder order.
