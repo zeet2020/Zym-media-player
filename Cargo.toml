@@ -40,9 +40,15 @@ codegen-units = 1
 [target."cfg(windows)".build-dependencies]
 winresource = "0.1.20"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+# GPU rendering (src/glrender.rs): OpenGL through EGL on Linux, WGL on Windows.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 glow = "0.16"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 khronos-egl = { version = "6", features = ["dynamic"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux packages (built in .github/workflows/release.yml).
 [package.metadata.deb]

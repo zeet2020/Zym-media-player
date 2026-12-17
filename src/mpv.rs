@@ -621,7 +621,7 @@ pub fn renderer() -> &'static str {
 }
 
 /// OpenGL (mpv's GPU renderer, read back) unless Settings turned it off or GL setup fails.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn gl_context(mpv: *mut mpv_handle) -> Option<(crate::glrender::Gl, *mut mpv_render_context)> {
     if !settings::player_prefs().gpu_render {
         return None;
@@ -647,12 +647,12 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
     let (ready, wait) = std::sync::mpsc::channel();
     let spawn = std::thread::Builder::new().name("zym-render".into()); // named: per-thread CPU in top/ps
     spawn.spawn(move || unsafe {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let (mut gl, rctx) = match gl_context(mpv.0) {
             Some((g, r)) => (Some(g), r),
             None => (None, sw_context(mpv.0)),
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let rctx = sw_context(mpv.0);
         mpv_render_context_set_update_callback(rctx, Some(on_update), wake_me as *const Wake as *mut c_void);
         ready.send(()).ok();
@@ -695,9 +695,9 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
             if !pending || packed == 0 {
                 continue;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let upscale = gl.is_some(); // mpv's GPU scaler beats GPUI's stretch; sw upscaling costs CPU
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let upscale = false;
             let (w, h) = fit_to_view((packed >> 32) as u32, packed as u32, VIEW_PX.load(Ordering::Relaxed), upscale);
             let mut dims = [w as i32, h as i32];
@@ -713,7 +713,7 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
                 }
                 _ => Vec::with_capacity(n),
             };
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if let Some(gl) = gl.as_mut() {
                 buf.set_len(n); // SAFETY: read_pixels writes all w*h*4 bytes (pack alignment 4)
                 let r = gl.render(rctx, w as i32, h as i32, &mut buf);

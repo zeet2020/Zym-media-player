@@ -68,7 +68,7 @@ pub struct PlayerPrefs {
     /// (saved as "remembered", see `Remembered`).
     #[serde(default = "yes")]
     pub remember: bool,
-    /// Draw video with mpv's GPU renderer (OpenGL, Linux) instead of the software one. Applies at startup.
+    /// Draw video with mpv's GPU renderer (OpenGL; Linux, Windows) instead of the software one. Applies at startup.
     #[serde(default = "yes")]
     pub gpu_render: bool,
 }
@@ -712,7 +712,7 @@ impl Player {
                 .on_click(cx.listener(move |this, _, _, _| this.set_remember(!remember))),
             )
             .child(heading("DECODING"))
-            .when(cfg!(target_os = "linux"), |d| {
+            .when(cfg!(any(target_os = "linux", windows)), |d| {
                 let gpu = s.prefs.gpu_render;
                 d.child(
                     switch_row(
