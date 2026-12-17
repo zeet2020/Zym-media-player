@@ -549,7 +549,12 @@ pub(crate) fn spawn_event_thread(mpv: Arc<Mpv>, size: VideoSize, latest: Latest,
                 mpv_event_id_MPV_EVENT_LOG_MESSAGE => {
                     let m = &*(ev.data as *const mpv_event_log_message);
                     let s = |p: *const i8| std::ffi::CStr::from_ptr(p).to_string_lossy();
-                    log::add(log::Level::from_mpv(&s(m.level)), &format!("mpv/{}", s(m.prefix)), &s(m.text));
+                    let prefix = s(m.prefix);
+                    // The render API loads every hwdec interop up front; the DRM overlay one (for mpv's
+                    // own DRM output) wants a display fd we don't give (-1: only render_fd, for VAAPI)
+                    // and logs an error while bowing out. Expected, so debug.
+                    let level = if prefix.ends_with("/drmprime-overlay") { log::Level::Debug } else { log::Level::from_mpv(&s(m.level)) };
+                    log::add(level, &format!("mpv/{prefix}"), &s(m.text));
                 }
                 mpv_event_id_MPV_EVENT_FILE_LOADED => {
                     let after = std::mem::take(&mut *mpv.1.lock().unwrap_or_else(PoisonError::into_inner));
@@ -613,11 +618,17 @@ fn sw_context(mpv: *mut mpv_handle) -> *mut mpv_render_context {
     }
 }
 
-/// The renderer in use, for Settings ("software" until the render thread picks one).
-static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The GPU rendering video: (name, made by NVIDIA). Unset = software renderer.
+static GPU: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
 
-pub fn renderer() -> &'static str {
-    RENDERER.get().map_or("software", String::as_str)
+/// The renderer in use, for Settings.
+pub fn renderer() -> String {
+    GPU.get().map_or_else(|| "software".into(), |(name, _)| format!("GPU ({name})"))
+}
+
+/// Whether the rendering GPU is NVIDIA's (None: software renderer). Decides the decoder order.
+pub fn gpu_is_nvidia() -> Option<bool> {
+    GPU.get().map(|g| g.1)
 }
 
 /// OpenGL (mpv's GPU renderer, read back) unless Settings turned it off or GL setup fails.
@@ -629,8 +640,9 @@ fn gl_context(mpv: *mut mpv_handle) -> Option<(crate::glrender::Gl, *mut mpv_ren
     let gl = crate::glrender::Gl::new().map_err(|e| log::error("render", &format!("OpenGL unavailable, using software: {e}"))).ok()?;
     match gl.create_mpv_context(mpv) {
         Ok(rctx) => {
-            log::info("render", &format!("OpenGL: {}", gl.describe()));
-            RENDERER.set(format!("GPU ({})", gl.gpu_name())).ok();
+            let vaapi = gl.render_node().filter(|_| !gl.is_nvidia()).map(|n| format!(", VAAPI interop on {n}")).unwrap_or_default();
+            log::info("render", &format!("OpenGL: {}{vaapi}", gl.describe()));
+            GPU.set((gl.gpu_name(), gl.is_nvidia())).ok();
             Some((gl, rctx))
         }
         Err(r) => {

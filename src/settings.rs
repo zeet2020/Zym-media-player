@@ -213,10 +213,19 @@ pub fn hwdec_value(on: bool) -> &'static str {
     // nvdec/vaapi first: zero-copy into the GPU renderer's OpenGL textures (no GPU -> RAM -> GPU
     // round trip per frame). mpv only picks them when the renderer has the interop, so the
     // software renderer falls through to the copy-back decoders.
-    if on { HWDEC } else { "no" }
+    hwdec_list(on, crate::mpv::gpu_is_nvidia() == Some(false))
 }
 
-pub const HWDEC: &str = "nvdec,vaapi,nvdec-copy,vaapi-copy,d3d11va-copy,videotoolbox-copy";
+/// `other_gpu`: rendering on an Intel/AMD GPU (the integrated one in a laptop that also has an
+/// NVIDIA GPU). NVIDIA's decoders go last: nvdec can't be zero-copy into another vendor's OpenGL,
+/// and nvdec-copy would wake the NVIDIA GPU (battery) for what the rendering GPU can decode.
+fn hwdec_list(on: bool, other_gpu: bool) -> &'static str {
+    match (on, other_gpu) {
+        (false, _) => "no",
+        (true, false) => "nvdec,vaapi,nvdec-copy,vaapi-copy,d3d11va-copy,videotoolbox-copy",
+        (true, true) => "vaapi,vaapi-copy,d3d11va-copy,videotoolbox-copy,nvdec-copy",
+    }
+}
 
 // ------------------------------------------------------------------ enabled / disabled plugins
 
@@ -812,6 +821,13 @@ mod tests {
         assert!(p.hwdec, "missing hwdec -> on");
         assert_eq!(super::hwdec_value(false), "no");
         assert!(!super::hwdec_value(true).contains("vulkan") && !super::hwdec_value(true).contains("auto"));
+        for other_gpu in [false, true] {
+            let list = super::hwdec_list(true, other_gpu);
+            assert!(!list.contains("vulkan") && !list.contains("auto"), "{list}");
+        }
+        // Rendering on Intel/AMD: NVIDIA's decoders last, the rendering GPU's own first.
+        assert!(super::hwdec_list(true, true).starts_with("vaapi,") && super::hwdec_list(true, true).ends_with(",nvdec-copy"));
+        assert!(super::hwdec_list(true, false).starts_with("nvdec,"));
     }
 
     #[test]

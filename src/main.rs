@@ -387,12 +387,13 @@ impl Player {
         // drifts against 60 fps video (16.7 ms) and drops/doubles a frame every ~0.4 s (judder).
         let (frame_tx, mut frame_rx) = futures::channel::mpsc::unbounded::<()>();
         spawn_render_thread(mpv.clone(), latest.clone(), size, wake_render, frame_tx);
+        // The rendering GPU is known now: on Intel/AMD, NVIDIA's decoders go last (settings::hwdec_value).
+        mpv.cmd(&["set", "hwdec", settings::hwdec_value(settings::player_prefs().hwdec)]);
         // Only after the render context exists: loading earlier races vo/libmpv ("No render context set").
         for f in &files {
             mpv.load(f, "append-play"); // dirs and .m3u expand natively in mpv
         }
 
-        // ponytail: 60Hz poll; swap for a channel + cx.notify from the render thread if it matters.
         cx.on_app_quit(move |this, _| {
             this.save_position();
             this.remember_choices(true);
