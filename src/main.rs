@@ -34,10 +34,10 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AssetSource, Bounds, ClickEvent, ExternalPaths, Context, Div, FocusHandle, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, RenderImage, ScrollEvent, SharedString, Stateful,
-    Window, WindowBounds, WindowOptions, div, img, linear_color_stop, linear_gradient, prelude::*,
-    px, relative, rgb, rgba, size, svg,
+    App, AssetSource, Bounds, ClickEvent, CursorStyle, Decorations, DispatchPhase, ExternalPaths, Context, Div,
+    FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderImage, ResizeEdge,
+    ScrollEvent, SharedString, Size, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size, svg,
 };
 use image::{Frame, ImageBuffer};
 use explorer::Explorer;
@@ -240,6 +240,8 @@ pub struct Player {
     title: SharedString,
     focus: FocusHandle,
     last_move: Instant,
+    /// Left press on our own title bar (client-side decorations); the next move starts a window move.
+    title_drag: bool,
     seek_hover: Option<f32>, // window x of mouse over seek bar
     dragging: bool,
     panel: Panel,
@@ -433,6 +435,7 @@ impl Player {
             title: SharedString::default(),
             focus,
             last_move: Instant::now(),
+            title_drag: false,
             seek_hover: None,
             dragging: false,
             panel: if files.len() > 1 { Panel::Playlist } else { Panel::None }, // empty start: nothing open
@@ -1614,11 +1617,26 @@ impl Render for Player {
             .child(seek)
             .child(controls);
 
+        // GNOME/Cinnamon Wayland draw no title bar (no xdg-decoration): GPUI falls back to client-side
+        // decorations, so the top strip becomes the title bar (drag, double-click, window buttons).
+        let csd = matches!(window.window_decorations(), Decorations::Client { .. }) && !window.is_fullscreen();
+        let wc = window.window_controls();
         let top = div()
             .id("top")
             .opacity(ui_alpha)
             .text_color(rgb(0xf0f0f0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if csd {
+                    if e.click_count == 2 { window.zoom_window() } else { this.title_drag = true }
+                }
+            }))
+            // Move on the first motion, not on press: a press that grabs the pointer eats double-clicks.
+            .on_mouse_move(cx.listener(|this, _, window, _| {
+                if std::mem::take(&mut this.title_drag) {
+                    window.start_window_move();
+                }
+            }))
             .absolute()
             .top_0()
             .left_0()
@@ -1630,9 +1648,22 @@ impl Render for Player {
             .flex()
             .items_start()
             .gap_2()
-            // Windowed, the OS title bar already shows it; only fullscreen needs it here.
-            .child(div().flex_1().min_w_0().pt_1().overflow_hidden().text_ellipsis().whitespace_nowrap().when(window.is_fullscreen(), |d| d.child(self.title.clone())))
-            .children(self.info_button(cx));
+            // Windowed, the OS title bar already shows it; only fullscreen (or no OS title bar) needs it here.
+            .child(div().flex_1().min_w_0().pt_1().overflow_hidden().text_ellipsis().whitespace_nowrap().when(window.is_fullscreen() || csd, |d| d.child(self.title.clone())))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    // Not drag area: wiggling a pressed button mustn't move the window. Still keeps the controls shown.
+                    .on_mouse_move(cx.listener(|this, _, _, cx| {
+                        this.last_move = Instant::now();
+                        cx.stop_propagation();
+                    }))
+                    .children(self.info_button(cx))
+                    .when(csd && wc.minimize, |d| d.child(icon_button("win-min", "").child(icon("win-min")).on_click(|_, w, _| w.minimize_window())))
+                    .when(csd && wc.maximize, |d| d.child(icon_button("win-max", "").child(icon("win-max")).on_click(|_, w, _| w.zoom_window())))
+                    .when(csd, |d| d.child(icon_button("win-close", "").child(icon("win-close")).on_click(|_, w, _| w.remove_window()))),
+            );
 
         let count = self.mpv.get_i64("playlist-count").unwrap_or(0) as usize;
         let shown = if self.panel == Panel::Playlist { self.playlist() } else { vec![] }; // only built when visible
@@ -1790,6 +1821,7 @@ impl Render for Player {
                 this.dragging = false;
                 this.slider_drag = None;
                 this.text_drag = false;
+                this.title_drag = false;
                 this.end_panel_drag();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, _| this.open_menu(e.position)))
@@ -1797,6 +1829,7 @@ impl Render for Player {
                 this.dragging = false;
                 this.slider_drag = None;
                 this.text_drag = false;
+                this.title_drag = false;
                 this.end_panel_drag();
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -1832,6 +1865,58 @@ impl Render for Player {
             }))
             .when(self.about, |d| d.child(self.about_dialog(cx)))
             .children(self.install_dialog(cx))
+            // Client-side decorations have no compositor frame to grab: resize from the window's edges.
+            // Last child, so its cursor wins over everything below it.
+            .when(csd && !window.is_maximized(), |d| d.child(canvas(|_, _, _| {}, |_, _, window, _| {
+                let edge = resize_edge(window.mouse_position(), window.viewport_size());
+                if let Some(e) = edge {
+                    window.set_window_cursor_style(resize_cursor(e));
+                }
+                window.on_mouse_event(move |e: &MouseMoveEvent, _, window, _| {
+                    if resize_edge(e.position, window.viewport_size()) != edge {
+                        window.refresh(); // repaint to update the cursor
+                    }
+                });
+                window.on_mouse_event(|e: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left
+                        && let Some(edge) = resize_edge(e.position, window.viewport_size())
+                    {
+                        window.start_window_resize(edge);
+                        cx.stop_propagation();
+                    }
+                });
+            }).absolute().size_full()))
+    }
+}
+
+/// The window edge under `p`, for client-side resizing. Corners reach 16 px along each edge:
+/// a 6×6 px target is too small to hit.
+fn resize_edge(p: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
+    let side = |v: Pixels, max: Pixels, d: f32| if v < px(d) { -1 } else if v > max - px(d) { 1 } else { 0 };
+    let (ex, ey) = (side(p.x, size.width, 6.), side(p.y, size.height, 6.));
+    let (cx, cy) = (side(p.x, size.width, 16.), side(p.y, size.height, 16.));
+    let (x, y) = if (ex != 0 && cy != 0) || (ey != 0 && cx != 0) { (cx, cy) } else { (ex, ey) };
+    use ResizeEdge::*;
+    Some(match (y, x) {
+        (0, 0) => return None,
+        (-1, -1) => TopLeft,
+        (-1, 1) => TopRight,
+        (1, -1) => BottomLeft,
+        (1, 1) => BottomRight,
+        (-1, _) => Top,
+        (1, _) => Bottom,
+        (_, -1) => Left,
+        _ => Right,
+    })
+}
+
+fn resize_cursor(e: ResizeEdge) -> CursorStyle {
+    use ResizeEdge::*;
+    match e {
+        Top | Bottom => CursorStyle::ResizeUpDown,
+        Left | Right => CursorStyle::ResizeLeftRight,
+        TopLeft | BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        TopRight | BottomLeft => CursorStyle::ResizeUpRightDownLeft,
     }
 }
 
@@ -1848,7 +1933,7 @@ impl AssetSource for Assets {
                 }
             };
         }
-        Ok(icons!("fullscreen", "fullscreen-exit", "prev", "next", "playlist", "settings", "explore", "gear", "stop", "volume", "volume-mute", "play", "pause", "rewind", "forward", "edit", "trash"))
+        Ok(icons!("fullscreen", "fullscreen-exit", "prev", "next", "playlist", "settings", "explore", "gear", "stop", "volume", "volume-mute", "play", "pause", "rewind", "forward", "edit", "trash", "win-min", "win-max", "win-close"))
     }
 
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
@@ -1948,6 +2033,16 @@ mod tests {
         assert_eq!((sans, mono.as_ref()), (None, "monospace"), "fontconfig's pick isn't loadable: no override");
         let (sans, _) = super::pick_fonts(&names(&["Noto Sans"]), |_| None);
         assert_eq!(sans, None, "no fontconfig");
+    }
+
+    #[test]
+    fn resize_edge_finds_edges_and_corners() {
+        use gpui::{ResizeEdge::*, point, px, size};
+        let e = |x: f32, y: f32| super::resize_edge(point(px(x), px(y)), size(px(800.), px(600.)));
+        assert_eq!(e(400., 300.), None);
+        assert_eq!((e(2., 300.), e(798., 300.), e(400., 2.), e(400., 598.)), (Some(Left), Some(Right), Some(Top), Some(Bottom)));
+        assert_eq!((e(2., 2.), e(10., 2.), e(2., 590.), e(790., 598.)), (Some(TopLeft), Some(TopLeft), Some(BottomLeft), Some(BottomRight)));
+        assert_eq!(e(30., 2.), Some(Top), "past the corner zone");
     }
 
     #[test]
