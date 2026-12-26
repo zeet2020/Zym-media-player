@@ -52,6 +52,7 @@ Drop mpv `.lua` or `.js` scripts into `~/.config/zym-player/plugins/`
 | Left / Right | Seek 5 s |
 | J / L | Seek 10 s |
 | Up / Down | Volume +/- 5 |
+| Mouse wheel / touchpad scroll | Volume +/- 2 |
 | M | Mute |
 | F | Fullscreen |
 | . / , | Frame step forward / back |

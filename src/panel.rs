@@ -116,6 +116,7 @@ impl Player {
             .text_sm()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) // never reach the video
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(edge)
     }
 }

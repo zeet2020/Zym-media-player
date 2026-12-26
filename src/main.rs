@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AssetSource, Bounds, ClickEvent, CursorStyle, Decorations, DispatchPhase, ExternalPaths, Context, Div,
     FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderImage, ResizeEdge,
-    ScrollEvent, SharedString, Size, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img,
+    ScrollDelta, ScrollEvent, SharedString, Size, Stateful, Window, WindowBounds, WindowOptions, canvas, div, img,
     linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size, svg,
 };
 use image::{Frame, ImageBuffer};
@@ -235,11 +235,15 @@ const HIDE_AFTER: Duration = Duration::from_millis(2500);
 
 pub struct Player {
     pub mpv: Arc<Mpv>,
+    /// mpv's event thread and the render thread: waited for on exit, empty after that.
+    mpv_threads: Vec<std::thread::JoinHandle<()>>,
     latest: Latest,
     frame: Option<Arc<RenderImage>>,
     title: SharedString,
     focus: FocusHandle,
     last_move: Instant,
+    /// Last volume change by wheel or key: shows the volume pill (None once it has faded out).
+    volume_at: Option<Instant>,
     /// Left press on our own title bar (client-side decorations); the next move starts a window move.
     title_drag: bool,
     seek_hover: Option<f32>, // window x of mouse over seek bar
@@ -384,11 +388,11 @@ impl Player {
         let latest: Latest = Arc::default();
         let size: VideoSize = Arc::default();
         let wake_render: &'static Wake = Box::leak(Box::new((Mutex::new(false), Condvar::new())));
-        let mut events = Some(spawn_event_thread(mpv.clone(), size.clone(), latest.clone(), wake_render));
+        let events = spawn_event_thread(mpv.clone(), size.clone(), latest.clone(), wake_render);
         // The render thread wakes the tick as soon as a frame is ready: polling on a 16 ms timer
         // drifts against 60 fps video (16.7 ms) and drops/doubles a frame every ~0.4 s (judder).
         let (frame_tx, mut frame_rx) = futures::channel::mpsc::unbounded::<()>();
-        spawn_render_thread(mpv.clone(), latest.clone(), size, wake_render, frame_tx);
+        let render = spawn_render_thread(mpv.clone(), latest.clone(), size, wake_render, frame_tx);
         // The rendering GPU is known now: on Intel/AMD, NVIDIA's decoders go last (settings::hwdec_value).
         mpv.cmd(&["set", "hwdec", settings::hwdec_value(settings::player_prefs().hwdec)]);
         // Only after the render context exists: loading earlier races vo/libmpv ("No render context set").
@@ -396,26 +400,22 @@ impl Player {
             mpv.load(f, "append-play"); // dirs and .m3u expand natively in mpv
         }
 
-        cx.on_app_quit(move |this, _| {
-            this.save_position();
-            this.remember_choices(true);
-            // Stop mpv before the process exits: its decoder threads keep running otherwise, and libc's
-            // exit handlers (NVDEC/CUDA teardown) pull the GPU out from under them -> segfault on quit.
-            // The core uninits playback before MPV_EVENT_SHUTDOWN, which ends the event thread.
-            this.mpv.cmd(&["quit"]);
-            if let Some(h) = events.take() {
-                let until = Instant::now() + Duration::from_secs(2);
-                while !h.is_finished() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
+        // Q or the menu quits the app with the player alive. Closing the window drops the player first,
+        // and on_app_quit doesn't run for a dropped entity: on_release covers that.
+        cx.on_app_quit(|this, _| {
+            this.shut_down();
             async {}
         })
         .detach();
+        cx.on_release(|this, _| this.shut_down()).detach();
         cx.spawn_in(window, async move |this, cx| loop {
             // A new frame, or 16 ms for fades, the time readout and everything else the tick does.
             let timer = cx.background_executor().timer(Duration::from_millis(16));
-            futures::future::select(std::pin::pin!(timer), futures::StreamExt::next(&mut frame_rx)).await;
+            if !next_tick(timer, &mut frame_rx).await {
+                log::info("app", "mpv has quit, closing");
+                cx.update(|_, cx| cx.quit()).ok();
+                break;
+            }
             if let Err(e) = this.update_in(cx, |p, window, cx| p.tick(window, cx)) {
                 // Only a dropped player ends the loop; anything else is logged and retried.
                 if this.upgrade().is_none() {
@@ -430,11 +430,13 @@ impl Player {
         window.focus(&focus, cx);
         let player = Self {
             mpv,
+            mpv_threads: vec![events, render],
             latest,
             frame: None,
             title: SharedString::default(),
             focus,
             last_move: Instant::now(),
+            volume_at: None,
             title_drag: false,
             seek_hover: None,
             dragging: false,
@@ -603,9 +605,11 @@ impl Player {
         // second for the time readout, auto-hide and property changes. Input redraws by itself.
         // A full redraw per 16 ms tick cost ~6% CPU while paused.
         let fading = self.ui_alpha > 0.0 && self.ui_alpha < 1.0;
-        if new_frame || fading || self.viz.active || beat % 15 == 0 {
+        if new_frame || fading || self.volume_at.is_some() || self.viz.active || beat % 15 == 0 {
             cx.notify();
         }
+        // After the check above, so the last redraw takes the faded pill off the screen.
+        self.volume_at = self.volume_at.filter(|t| pill_alpha(t.elapsed()) > 0.);
     }
 
     /// (display name, is_current) for each playlist entry.
@@ -630,6 +634,7 @@ impl Player {
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.notify(); // show the result now, not at the next idle redraw
         let ks = &e.keystroke;
         if let Some(f) = self.editing.clone() {
             let plain = !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform;
@@ -655,7 +660,6 @@ impl Player {
                     }
                 }
             }
-            cx.notify();
             return;
         }
         if ks.key == "escape" && (self.menu.is_some() || self.about || self.install.is_some()) {
@@ -683,8 +687,8 @@ impl Player {
             "right" => m.cmd(&["seek", "5"]),
             "j" => m.cmd(&["seek", "-10"]),
             "l" => m.cmd(&["seek", "10"]),
-            "up" => m.cmd(&["add", "volume", "5"]),
-            "down" => m.cmd(&["add", "volume", "-5"]),
+            "up" => self.add_volume(5.),
+            "down" => self.add_volume(-5.),
             "m" => m.cmd(&["cycle", "mute"]),
             "f" => window.toggle_fullscreen(),
             "escape" if window.is_fullscreen() => window.toggle_fullscreen(),
@@ -744,6 +748,30 @@ impl Player {
         self.stopped_at = self.mpv.get_i64("playlist-pos").filter(|p| *p >= 0);
         self.mpv.reset_stream_opts(); // drop plugin-forced title/headers too
         self.mpv.cmd(&["stop"]); // full stop: ends playback and clears the playlist
+    }
+
+    /// Save, then stop mpv before the process exits: its decoder threads and our render thread keep
+    /// running otherwise, and libc's exit handlers (NVDEC/CUDA, OpenGL teardown) pull the GPU out from
+    /// under them -> segfault. The core uninits playback before MPV_EVENT_SHUTDOWN, which ends both
+    /// threads (the render thread frees its context first). Runs once.
+    fn shut_down(&mut self) {
+        let threads = std::mem::take(&mut self.mpv_threads);
+        if threads.is_empty() {
+            return;
+        }
+        self.save_position();
+        self.remember_choices(true);
+        self.mpv.cmd(&["quit"]);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !threads.iter().all(|h| h.is_finished()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Change the volume and show the volume pill.
+    fn add_volume(&mut self, step: f32) {
+        self.mpv.cmd(&["add", "volume", &format!("{step:.2}")]);
+        self.volume_at = Some(Instant::now());
     }
 
     /// Play/pause; after Stop, restart the item that was playing (or the first).
@@ -1080,6 +1108,7 @@ impl Player {
             .text_sm()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) // don't reach the video
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(body)
     }
 
@@ -1298,6 +1327,7 @@ fn side_panel(window: &Window) -> Stateful<Div> {
         .id("side-panel")
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()) // don't reach the video
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         // Floating card: inset from the edges, soft corners, shadow.
         .absolute()
         .top(px(PANEL_V))
@@ -1401,6 +1431,15 @@ impl Render for Player {
                     window.toggle_fullscreen(); // 2nd pause toggle above undoes the 1st click's
                 }
             }))
+            // Panels on top stop the scroll themselves; the control bar lets it through to here.
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, cx| {
+                let step = volume_step(e.delta);
+                if step == 0. {
+                    return; // sideways
+                }
+                this.add_volume(step);
+                cx.notify();
+            }))
             .child(match &self.frame {
                 // A plain guard: the arm only needs to know a load is in progress.
                 _ if loading.is_some() => div()
@@ -1455,6 +1494,10 @@ impl Render for Player {
                         .text_sm()
                         .child(text),
                 )
+            })
+            // Below the title row; lower still for music, whose title sits up there.
+            .when_some(self.volume_at, |d, at| {
+                d.child(volume_pill(volume, muted).top(px(if self.audio_only() { 104. } else { 56. })).opacity(pill_alpha(at.elapsed())))
             });
 
         // --- seek bar with hover time + drag ---
@@ -1519,7 +1562,7 @@ impl Render for Player {
                     .child(fmt_time(f as f64 * dur))
             }));
 
-        // --- volume: 10 clickable segments, scroll to adjust ---
+        // --- volume: 10 clickable segments (scrolling, here or anywhere on the video: see `video`) ---
         let vol_level = if muted { 0 } else { (volume / 10.0).round() as usize };
         let volume_bar = div()
             .id("volume")
@@ -1527,11 +1570,6 @@ impl Render for Player {
             .items_end()
             .gap(px(2.))
             .h(px(18.)) // same height as the icons so the meter sits on the icon line
-            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, _| {
-                // 5 per wheel notch (one 20 px line); a touchpad's many small deltas add up to the same.
-                let dy = f32::from(e.delta.pixel_delta(px(20.)).y);
-                this.mpv.cmd(&["add", "volume", &format!("{:.2}", dy / 4.)]);
-            }))
             .children((1..=10).map(|i| {
                 div()
                     .id(("vol", i))
@@ -1654,7 +1692,9 @@ impl Render for Player {
                 div()
                     .flex()
                     .gap_1()
-                    // Not drag area: wiggling a pressed button mustn't move the window. Still keeps the controls shown.
+                    // Not title bar: a double-click on a button mustn't maximize the window...
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // ...nor wiggling a pressed one move it. Still keeps the controls shown.
                     .on_mouse_move(cx.listener(|this, _, _, cx| {
                         this.last_move = Instant::now();
                         cx.stop_propagation();
@@ -1889,6 +1929,56 @@ impl Render for Player {
     }
 }
 
+/// Wait for a new frame or the timer. False once the render thread is gone: mpv itself has quit (a
+/// script or input.conf can do that). The closed channel is always ready, so waiting on would spin.
+async fn next_tick(timer: impl Future<Output = ()>, frames: &mut futures::channel::mpsc::UnboundedReceiver<()>) -> bool {
+    use futures::future::{Either, select};
+    !matches!(select(std::pin::pin!(timer), futures::StreamExt::next(frames)).await, Either::Right((None, _)))
+}
+
+/// Volume change for a scroll: 2 per wheel notch, mpv's default. A notch is 3 lines (GPUI on Linux,
+/// Windows' default); a touchpad's many small pixel deltas add up to the same. Capped per event:
+/// Windows set to scroll "one screen at a time" reports a huge line count.
+fn volume_step(delta: ScrollDelta) -> f32 {
+    (f32::from(delta.pixel_delta(px(20.)).y) / 30.).clamp(-10., 10.)
+}
+
+/// Volume pill opacity: 1 s on screen after the last change, then a 300 ms fade.
+fn pill_alpha(since: Duration) -> f32 {
+    (1. - (since.as_secs_f32() - 1.) / 0.3).clamp(0., 1.)
+}
+
+/// Icon, track and percentage, shown over the video while the volume changes. The track is full at
+/// 100%, like the meter in the control bar; the number tells how far a boost goes past it.
+fn volume_pill(volume: f64, muted: bool) -> Div {
+    div()
+        .absolute()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_2()
+        .rounded_full()
+        .bg(t().surface())
+        .border_1()
+        .border_color(t().border())
+        .shadow_lg()
+        .text_sm()
+        .text_color(t().fg())
+        .child(icon(if muted { "volume-mute" } else { "volume" }).text_color(t().fg()))
+        .child(
+            div().w(px(140.)).h(px(4.)).rounded_full().bg(t().pressed()).child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .bg(if muted { t().dim() } else { t().accent() })
+                    .w(relative((volume / 100.).clamp(0., 1.) as f32)),
+            ),
+        )
+        // Fixed width: the pill mustn't change size between 9%, 99% and 100%.
+        .child(div().w(px(36.)).text_right().child(format!("{volume:.0}%")))
+}
+
 /// The window edge under `p`, for client-side resizing. Corners reach 16 px along each edge:
 /// a 6×6 px target is too small to hit.
 fn resize_edge(p: Point<Pixels>, size: Size<Pixels>) -> Option<ResizeEdge> {
@@ -2033,6 +2123,37 @@ mod tests {
         assert_eq!((sans, mono.as_ref()), (None, "monospace"), "fontconfig's pick isn't loadable: no override");
         let (sans, _) = super::pick_fonts(&names(&["Noto Sans"]), |_| None);
         assert_eq!(sans, None, "no fontconfig");
+    }
+
+    #[test]
+    fn ui_loop_ends_when_mpv_quits() {
+        use futures::{channel::mpsc::unbounded, executor::block_on, future::{pending, ready}};
+        let (tx, mut rx) = unbounded();
+        assert!(block_on(super::next_tick(ready(()), &mut rx)), "timer");
+        tx.unbounded_send(()).unwrap();
+        assert!(block_on(super::next_tick(pending(), &mut rx)), "new frame");
+        // The render thread ends with mpv and drops its sender. A frame still queued comes first.
+        tx.unbounded_send(()).unwrap();
+        drop(tx);
+        assert!(block_on(super::next_tick(pending(), &mut rx)), "last frame");
+        assert!(!block_on(super::next_tick(pending(), &mut rx)), "mpv gone: stop, don't spin");
+    }
+
+    #[test]
+    fn wheel_changes_volume_like_mpv() {
+        use gpui::{ScrollDelta::*, point, px};
+        use super::volume_step as v;
+        assert_eq!((v(Lines(point(0., 3.))), v(Lines(point(0., -3.)))), (2., -2.), "one notch");
+        assert_eq!(v(Pixels(point(px(0.), px(15.)))), 0.5, "touchpad");
+        assert_eq!(v(Lines(point(3., 0.))), 0., "sideways");
+        assert_eq!(v(Lines(point(0., u32::MAX as f32))), 10., "page scrolling is capped");
+    }
+
+    #[test]
+    fn volume_pill_holds_then_fades() {
+        let a = |ms| super::pill_alpha(std::time::Duration::from_millis(ms));
+        assert_eq!((a(0), a(1000), a(1310), a(9000)), (1., 1., 0., 0.));
+        assert!((a(1150) - 0.5).abs() < 0.01);
     }
 
     #[test]

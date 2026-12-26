@@ -652,13 +652,13 @@ fn gl_context(mpv: *mut mpv_handle) -> Option<(crate::glrender::Gl, *mut mpv_ren
     }
 }
 
-pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize, wake_me: &'static Wake, frame_ready: futures::channel::mpsc::UnboundedSender<()>) {
+pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize, wake_me: &'static Wake, frame_ready: futures::channel::mpsc::UnboundedSender<()>) -> std::thread::JoinHandle<()> {
     // Create the context before returning: a file whose VO initialises before it exists fails with
     // "No render context set" and plays without video. Callers should spawn this before any loadfile.
     // Created on the render thread itself: a GL context is current on one thread only.
     let (ready, wait) = std::sync::mpsc::channel();
-    let spawn = std::thread::Builder::new().name("zym-render".into()); // named: per-thread CPU in top/ps
-    spawn.spawn(move || unsafe {
+    let thread = std::thread::Builder::new().name("zym-render".into()); // named: per-thread CPU in top/ps
+    let thread = thread.spawn(move || unsafe {
         #[cfg(any(target_os = "linux", windows))]
         let (mut gl, rctx) = match gl_context(mpv.0) {
             Some((g, r)) => (Some(g), r),
@@ -764,6 +764,7 @@ pub(crate) fn spawn_render_thread(mpv: Arc<Mpv>, latest: Latest, size: VideoSize
     })
     .expect("render thread");
     wait.recv().expect("render thread died before creating its context");
+    thread
 }
 
 /// Hand a rendered frame to the UI, or keep it back while HOLD_FRAMES is on.
